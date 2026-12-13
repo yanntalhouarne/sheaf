@@ -9,8 +9,11 @@ Item {
     property bool rightToLeft: false
     property bool findOpen: false
     property bool outlineOpen: false
+    property bool editingStampText: false
     property string fitMode: "width" // "width" | "page" | "manual"
     property real zoomScale: 1.0
+
+    signal openSignatureLibraryRequested()
 
     // Active drag-box text selection (normalized [0..1] in displayed page coordinates).
     property int selectionPage: -1
@@ -144,6 +147,119 @@ Item {
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
+
+        // Collapsible Sign & Fill toolbar (S).
+        Rectangle {
+            id: signBar
+            objectName: "signBar"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 48
+            visible: backend.signMode
+            color: reader.barSurface
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                spacing: 8
+
+                ToolbarButton {
+                    objectName: "placeSigButton"
+                    text: backend.activeSignatureName !== ""
+                        ? qsTr("Signature: %1").arg(backend.activeSignatureName)
+                        : qsTr("Add Signature…")
+                    hint: qsTr("Click a page to place your signature")
+                    highlighted: backend.activeStampTool === "signature"
+                    onClicked: {
+                        if (backend.activeSignatureName === "") {
+                            reader.openSignatureLibraryRequested()
+                        } else {
+                            backend.activeStampTool = backend.activeStampTool === "signature" ? "" : "signature"
+                        }
+                    }
+                }
+
+                ToolbarButton {
+                    objectName: "manageSigButton"
+                    visible: backend.activeSignatureName !== ""
+                    text: qsTr("Signatures…")
+                    hint: qsTr("Draw, type, import, or switch saved signatures")
+                    onClicked: reader.openSignatureLibraryRequested()
+                }
+
+                ToolbarButton {
+                    objectName: "placeTextButton"
+                    text: qsTr("+ Text")
+                    hint: qsTr("Click a page to place editable text")
+                    highlighted: backend.activeStampTool === "text"
+                    onClicked: backend.activeStampTool = backend.activeStampTool === "text" ? "" : "text"
+                }
+
+                ToolbarButton {
+                    objectName: "placeDateButton"
+                    text: qsTr("+ Date")
+                    hint: qsTr("Click a page to stamp today's date")
+                    highlighted: backend.activeStampTool === "date"
+                    onClicked: backend.activeStampTool = backend.activeStampTool === "date" ? "" : "date"
+                }
+
+                ToolbarButton {
+                    objectName: "placeCheckButton"
+                    text: qsTr("+ ✓")
+                    hint: qsTr("Click a page to place a checkmark")
+                    highlighted: backend.activeStampTool === "check"
+                    onClicked: backend.activeStampTool = backend.activeStampTool === "check" ? "" : "check"
+                }
+
+                // Ink color swatches.
+                RowLayout {
+                    spacing: 6
+                    Layout.leftMargin: 4
+                    Repeater {
+                        model: ["#111827", "#1d4ed8", "#b91c1c"]
+                        delegate: Rectangle {
+                            required property string modelData
+                            Layout.preferredWidth: 18
+                            Layout.preferredHeight: 18
+                            radius: 9
+                            color: modelData
+                            border.width: backend.activeInkColor === modelData ? 2 : 1
+                            border.color: backend.activeInkColor === modelData ? theme.accent : reader.dividerColor
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: backend.activeInkColor = modelData
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: backend.activeStampTool !== ""
+                        ? qsTr("Click anywhere on a page to place")
+                        : qsTr("Drag to move · Corner handle to resize · Double-click text to edit")
+                    font.pixelSize: 12
+                    color: backend.activeStampTool !== "" ? theme.accent : reader.mutedInk
+                    elide: Text.ElideRight
+                    horizontalAlignment: Text.AlignLeft
+                }
+
+                ToolbarButton {
+                    text: qsTr("Done")
+                    hint: "Esc"
+                    onClicked: backend.signMode = false
+                }
+            }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: reader.dividerColor
+            }
+        }
 
         // Collapsible Find bar (Ctrl+F).
         Rectangle {
@@ -436,8 +552,10 @@ Item {
                         required property int sourcePageNumber
                         required property bool isImage
                         required property int extraRotation
+                        required property real widthPt
                         required property real aspect
                         required property bool selected
+                        required property var stamps
 
                         readonly property real safeAspect: Math.max(0.35, Math.min(2.8, aspect))
                         readonly property real availW: Math.max(200, readerList.width - 48)
@@ -528,23 +646,31 @@ Item {
                                 border.color: theme.accent
                             }
 
-                            // Click-and-drag text selection handler.
+                            // Click-and-drag text selection (or click-to-place in Sign mode).
                             MouseArea {
                                 id: selectArea
                                 anchors.fill: parent
                                 acceptedButtons: Qt.LeftButton
-                                cursorShape: Qt.IBeamCursor
+                                cursorShape: (backend.signMode && backend.activeStampTool !== "") ? Qt.CrossCursor : Qt.IBeamCursor
                                 property point startPt: Qt.point(0, 0)
                                 property bool dragging: false
 
                                 onPressed: function(mouse) {
+                                    backend.currentIndex = pageItem.index
+                                    if (backend.signMode && backend.activeStampTool !== "") {
+                                        const nx = mouse.x / Math.max(1, paper.width)
+                                        const ny = mouse.y / Math.max(1, paper.height)
+                                        backend.placeActiveToolAt(pageItem.index, nx, ny)
+                                        return
+                                    }
+                                    if (backend.signMode)
+                                        backend.selectedStampId = -1
                                     startPt = Qt.point(mouse.x, mouse.y)
                                     dragging = false
                                     preventStealing = false
-                                    backend.currentIndex = pageItem.index
                                 }
                                 onPositionChanged: function(mouse) {
-                                    if (!(mouse.buttons & Qt.LeftButton))
+                                    if (!(mouse.buttons & Qt.LeftButton) || (backend.signMode && backend.activeStampTool !== ""))
                                         return
                                     const dx = mouse.x - startPt.x
                                     const dy = mouse.y - startPt.y
@@ -573,6 +699,23 @@ Item {
                                 onCanceled: {
                                     dragging = false
                                     preventStealing = false
+                                }
+                            }
+
+                            // Placed signatures, text, dates, and checkmarks on this page.
+                            Repeater {
+                                model: pageItem.stamps || []
+                                delegate: StampOverlay {
+                                    required property var modelData
+                                    pageIndex: pageItem.index
+                                    stampData: modelData
+                                    paperWidth: paper.width
+                                    paperHeight: paper.height
+                                    pageWidthPt: pageItem.widthPt
+                                    interactive: backend.signMode
+                                    onTextEditingActiveChanged: function(active) {
+                                        reader.editingStampText = active
+                                    }
                                 }
                             }
 

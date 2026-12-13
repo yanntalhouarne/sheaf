@@ -4,6 +4,8 @@
     <file>ToolbarButton.qml</file>
     <file>PageTile.qml</file>
     <file>ReaderView.qml</file>
+    <file>StampOverlay.qml</file>
+    <file>SignatureDialog.qml</file>
     <file>GoToPageDialog.qml</file>
     <file>CompressDialog.qml</file>
     <file>SplitDialog.qml</file>

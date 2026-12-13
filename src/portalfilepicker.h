@@ -20,6 +20,7 @@ public:
     void savePdf(const QUrl &suggestedUrl, const QString &title,
                  const QString &acceptLabel, const QString &tag) override;
     void chooseFolder(const QString &title, const QString &startFolder, const QString &tag) override;
+    void openImage(const QString &title, const QString &startFolder, const QString &tag) override;
 
 private slots:
     void handleResponse(uint response, const QVariantMap &results);
@@ -30,7 +31,8 @@ private:
         Open,
         Append,
         Save,
-        Folder
+        Folder,
+        Image
     };
 
     void requestFile(const QString &method, const QString &title,

@@ -10,6 +10,29 @@
 
 namespace pdfops {
 
+struct PageStamp {
+    int id = 0;
+    QString kind;          // "signature" | "text" | "check"
+    QString signatureName; // Key in SignatureLibrary when kind == "signature"
+    QString text;          // Content when kind == "text"
+    qreal x = 0.25;        // Normalized [0..1] top-left in displayed page space
+    qreal y = 0.72;
+    qreal w = 0.26;        // Normalized [0..1] width in displayed page space
+    qreal h = 0.08;        // Normalized [0..1] height in displayed page space
+    qreal fontSizePt = 13.0;
+    QString colorHex = QStringLiteral("#111827");
+    // Transient snapshot populated before background save so worker threads
+    // never race with SignatureLibrary.
+    QImage resolvedImage;
+
+    bool sameContent(const PageStamp &other) const {
+        return kind == other.kind && signatureName == other.signatureName && text == other.text
+               && qFuzzyCompare(1.0 + x, 1.0 + other.x) && qFuzzyCompare(1.0 + y, 1.0 + other.y)
+               && qFuzzyCompare(1.0 + w, 1.0 + other.w) && qFuzzyCompare(1.0 + h, 1.0 + other.h)
+               && qFuzzyCompare(1.0 + fontSizePt, 1.0 + other.fontSizePt) && colorHex == other.colorHex;
+    }
+};
+
 struct PageSpec {
     int id = 0;
     int sourceId = 0;
@@ -20,12 +43,21 @@ struct PageSpec {
     int extraRotation = 0;  // Additional clockwise degrees: 0, 90, 180, or 270
     qreal widthPt = 612.0;  // Unrotated display width in PDF points
     qreal heightPt = 792.0; // Unrotated display height in PDF points
+    QList<PageStamp> stamps;
 
     // Content equivalence ignores transient UI ids so undoing back to the
     // last-saved arrangement cleanly clears the unsaved state.
     bool sameContent(const PageSpec &other) const {
-        return sourcePath == other.sourcePath && isImage == other.isImage
-               && sourcePage == other.sourcePage && extraRotation == other.extraRotation;
+        if (sourcePath != other.sourcePath || isImage != other.isImage
+            || sourcePage != other.sourcePage || extraRotation != other.extraRotation
+            || stamps.size() != other.stamps.size()) {
+            return false;
+        }
+        for (int i = 0; i < stamps.size(); ++i) {
+            if (!stamps[i].sameContent(other.stamps[i]))
+                return false;
+        }
+        return true;
     }
 };
 

@@ -183,6 +183,33 @@ void PortalFilePicker::chooseFolder(const QString &title, const QString &startFo
     requestFile(QStringLiteral("OpenFile"), title, options, Action::Folder, tag);
 }
 
+void PortalFilePicker::openImage(const QString &title, const QString &startFolder, const QString &tag) {
+    const PortalFileFilter imagesOnly{
+        tr("Images"),
+        {
+            {1, QStringLiteral("image/png")},
+            {1, QStringLiteral("image/jpeg")},
+            {1, QStringLiteral("image/webp")},
+            {0, QStringLiteral("*.png")},
+            {0, QStringLiteral("*.jpg")},
+            {0, QStringLiteral("*.jpeg")},
+            {0, QStringLiteral("*.webp")},
+            {0, QStringLiteral("*.bmp")},
+        },
+    };
+    const PortalFileFilter allFiles{tr("All files"), {{0, QStringLiteral("*")}}};
+
+    QVariantMap options;
+    options.insert(QStringLiteral("accept_label"), tr("Import"));
+    options.insert(QStringLiteral("modal"), true);
+    options.insert(QStringLiteral("multiple"), false);
+    options.insert(QStringLiteral("current_folder"), portalPathBytes(defaultFolder(startFolder)));
+    options.insert(QStringLiteral("filters"), QVariant::fromValue(PortalFileFilters{imagesOnly, allFiles}));
+    options.insert(QStringLiteral("current_filter"), QVariant::fromValue(imagesOnly));
+
+    requestFile(QStringLiteral("OpenFile"), title, options, Action::Image, tag);
+}
+
 bool PortalFilePicker::connectToRequestPath(const QString &path) {
     m_pendingPath = path;
     return QDBusConnection::sessionBus().connect(
@@ -294,6 +321,8 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
         emit saveSelected(url, tag);
     else if (action == Action::Folder)
         emit folderSelected(url, tag);
+    else if (action == Action::Image)
+        emit imageSelected(url, tag);
 }
 
 void PortalFilePicker::clearPending() {

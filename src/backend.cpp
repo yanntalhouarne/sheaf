@@ -1,6 +1,7 @@
 #include "backend.h"
 
 #include <QClipboard>
+#include <QDate>
 #include <QDir>
 #include <QEventLoopLocker>
 #include <QFileInfo>
@@ -45,13 +46,22 @@ QString ensurePdfExtension(const QString &path) {
 
 } // namespace
 
-Backend::Backend(FilePicker *picker, PageProvider *provider, QObject *parent)
+Backend::Backend(FilePicker *picker, PageProvider *provider, SignatureLibrary *signatures, QObject *parent)
     : QObject(parent),
       m_picker(picker),
       m_provider(provider),
+      m_signatures(signatures ? signatures : new SignatureLibrary({}, true, this)),
       m_ghostscriptAvailable(!QStandardPaths::findExecutable(QStringLiteral("gs")).isEmpty()) {
     connect(&m_model, &PageModel::selectionChanged, this, &Backend::selectionChanged);
     connect(&m_model, &PageModel::countChanged, this, &Backend::stateChanged);
+
+    m_activeSignatureName = m_signatures->firstSignatureName();
+    connect(m_signatures, &SignatureLibrary::changed, this, [this] {
+        if (m_activeSignatureName.isEmpty() || m_signatures->image(m_activeSignatureName).isNull()) {
+            m_activeSignatureName = m_signatures->firstSignatureName();
+            emit signModeChanged();
+        }
+    });
 
     if (m_picker) {
         connect(m_picker, &FilePicker::inputsSelected, this, [this](const QList<QUrl> &urls, bool append) {
@@ -85,6 +95,22 @@ Backend::Backend(FilePicker *picker, PageProvider *provider, QObject *parent)
                 m_pendingSplit.groups.clear();
             }
         });
+        connect(m_picker, &FilePicker::imageSelected, this, [this](const QUrl &url, const QString &tag) {
+            const QString path = url.toLocalFile();
+            if (path.isEmpty() || tag != QLatin1String("import_signature"))
+                return;
+            QString err;
+            const QString targetName = m_pendingImportSigName.trimmed().isEmpty()
+                                           ? QFileInfo(path).completeBaseName()
+                                           : m_pendingImportSigName.trimmed();
+            m_pendingImportSigName.clear();
+            if (!m_signatures->importFromFile(targetName, path, 0.28, &err)) {
+                setStatusBuilder([err] { return err; }, true);
+                return;
+            }
+            setActiveSignatureName(targetName);
+            setStatusBuilder([targetName] { return tr("Imported signature %1").arg(targetName); });
+        });
         connect(m_picker, &FilePicker::failed, this, [this](const QString &msg) {
             setStatusBuilder([msg] { return msg; }, true);
         });
@@ -106,9 +132,59 @@ void Backend::setReadMode(bool enabled) {
     if (m_readMode == next)
         return;
     m_readMode = next;
+    if (!m_readMode && m_signMode) {
+        m_signMode = false;
+        m_activeStampTool.clear();
+        m_selectedStampId = -1;
+        emit signModeChanged();
+    }
     emit readModeChanged();
     if (m_readMode && m_currentIndex >= 0)
         emit pageJumpRequested(m_currentIndex);
+}
+
+void Backend::setSignMode(bool enabled) {
+    const bool next = enabled && !empty();
+    if (next && !m_readMode)
+        setReadMode(true);
+    if (m_signMode == next)
+        return;
+    m_signMode = next;
+    if (!m_signMode) {
+        m_activeStampTool.clear();
+        m_selectedStampId = -1;
+    } else if (m_activeSignatureName.isEmpty()) {
+        m_activeSignatureName = m_signatures->firstSignatureName();
+    }
+    emit signModeChanged();
+}
+
+void Backend::setActiveSignatureName(const QString &name) {
+    if (m_activeSignatureName == name)
+        return;
+    m_activeSignatureName = name;
+    emit signModeChanged();
+}
+
+void Backend::setActiveStampTool(const QString &tool) {
+    if (m_activeStampTool == tool)
+        return;
+    m_activeStampTool = tool;
+    emit signModeChanged();
+}
+
+void Backend::setActiveInkColor(const QString &colorHex) {
+    if (m_activeInkColor == colorHex || colorHex.isEmpty())
+        return;
+    m_activeInkColor = colorHex;
+    emit signModeChanged();
+}
+
+void Backend::setSelectedStampId(int stampId) {
+    if (m_selectedStampId == stampId)
+        return;
+    m_selectedStampId = stampId;
+    emit signModeChanged();
 }
 
 bool Backend::dirty() const {
@@ -423,6 +499,247 @@ bool Backend::copyCurrentPageText() {
     return true;
 }
 
+int Backend::placeSignature(int pageIndex, qreal centerX, qreal centerY) {
+    if (m_busy || empty())
+        return -1;
+    const int idx = (pageIndex >= 0 && pageIndex < m_model.count()) ? pageIndex : std::max(0, m_currentIndex);
+    const QString sigName = !m_activeSignatureName.isEmpty() ? m_activeSignatureName : m_signatures->firstSignatureName();
+    if (sigName.isEmpty() || m_signatures->image(sigName).isNull()) {
+        setStatusBuilder([] { return tr("Create or import a signature first."); }, true);
+        return -1;
+    }
+
+    const QSizeF pagePt = m_model.effectiveSizePt(idx);
+    const qreal pageAspect = pagePt.height() > 0 ? (pagePt.width() / pagePt.height()) : (612.0 / 792.0);
+    const qreal sigAspect = m_signatures->aspect(sigName);
+    const qreal w = 0.26;
+    const qreal h = std::clamp((w * pageAspect) / std::max<qreal>(0.4, sigAspect), 0.035, 0.22);
+    const qreal cx = (centerX >= 0.0 && centerX <= 1.0) ? centerX : 0.50;
+    const qreal cy = (centerY >= 0.0 && centerY <= 1.0) ? centerY : 0.76;
+
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    pdfops::PageStamp st;
+    st.id = m_nextStampId++;
+    st.kind = QStringLiteral("signature");
+    st.signatureName = sigName;
+    st.w = w;
+    st.h = h;
+    st.x = std::clamp(cx - w * 0.5, 0.01, 1.0 - w - 0.01);
+    st.y = std::clamp(cy - h * 0.5, 0.01, 1.0 - h - 0.01);
+    st.colorHex = m_activeInkColor;
+    next[idx].stamps.append(st);
+
+    applyPages(next, idx, {});
+    m_selectedStampId = st.id;
+    m_activeStampTool.clear();
+    emit signModeChanged();
+    setStatusBuilder([sigName] { return tr("Placed signature %1").arg(sigName); });
+    return st.id;
+}
+
+int Backend::placeText(int pageIndex, qreal centerX, qreal centerY, const QString &initialText) {
+    if (m_busy || empty())
+        return -1;
+    const int idx = (pageIndex >= 0 && pageIndex < m_model.count()) ? pageIndex : std::max(0, m_currentIndex);
+    const qreal w = 0.28;
+    const qreal h = 0.045;
+    const qreal cx = (centerX >= 0.0 && centerX <= 1.0) ? centerX : 0.50;
+    const qreal cy = (centerY >= 0.0 && centerY <= 1.0) ? centerY : 0.50;
+
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    pdfops::PageStamp st;
+    st.id = m_nextStampId++;
+    st.kind = QStringLiteral("text");
+    st.text = initialText.isEmpty() ? tr("Text") : initialText;
+    st.w = w;
+    st.h = h;
+    st.x = std::clamp(cx - w * 0.5, 0.01, 1.0 - w - 0.01);
+    st.y = std::clamp(cy - h * 0.5, 0.01, 1.0 - h - 0.01);
+    st.fontSizePt = 13.0;
+    st.colorHex = m_activeInkColor;
+    next[idx].stamps.append(st);
+
+    applyPages(next, idx, {});
+    m_selectedStampId = st.id;
+    m_activeStampTool.clear();
+    emit signModeChanged();
+    return st.id;
+}
+
+int Backend::placeDate(int pageIndex, qreal centerX, qreal centerY) {
+    return placeText(pageIndex, centerX, centerY, QDate::currentDate().toString(Qt::ISODate));
+}
+
+int Backend::placeCheck(int pageIndex, qreal centerX, qreal centerY) {
+    if (m_busy || empty())
+        return -1;
+    const int idx = (pageIndex >= 0 && pageIndex < m_model.count()) ? pageIndex : std::max(0, m_currentIndex);
+    const QSizeF pagePt = m_model.effectiveSizePt(idx);
+    const qreal pageAspect = pagePt.height() > 0 ? (pagePt.width() / pagePt.height()) : (612.0 / 792.0);
+    const qreal w = 0.036;
+    const qreal h = std::clamp(w * pageAspect, 0.022, 0.08);
+    const qreal cx = (centerX >= 0.0 && centerX <= 1.0) ? centerX : 0.50;
+    const qreal cy = (centerY >= 0.0 && centerY <= 1.0) ? centerY : 0.50;
+
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    pdfops::PageStamp st;
+    st.id = m_nextStampId++;
+    st.kind = QStringLiteral("check");
+    st.w = w;
+    st.h = h;
+    st.x = std::clamp(cx - w * 0.5, 0.01, 1.0 - w - 0.01);
+    st.y = std::clamp(cy - h * 0.5, 0.01, 1.0 - h - 0.01);
+    st.colorHex = m_activeInkColor;
+    next[idx].stamps.append(st);
+
+    applyPages(next, idx, {});
+    m_selectedStampId = st.id;
+    m_activeStampTool.clear();
+    emit signModeChanged();
+    return st.id;
+}
+
+int Backend::placeActiveToolAt(int pageIndex, qreal centerX, qreal centerY) {
+    if (m_activeStampTool == QLatin1String("signature"))
+        return placeSignature(pageIndex, centerX, centerY);
+    if (m_activeStampTool == QLatin1String("text"))
+        return placeText(pageIndex, centerX, centerY);
+    if (m_activeStampTool == QLatin1String("date"))
+        return placeDate(pageIndex, centerX, centerY);
+    if (m_activeStampTool == QLatin1String("check"))
+        return placeCheck(pageIndex, centerX, centerY);
+    return -1;
+}
+
+void Backend::moveStamp(int pageIndex, int stampId, qreal newX, qreal newY) {
+    if (m_busy || pageIndex < 0 || pageIndex >= m_model.count())
+        return;
+    QList<pdfops::PageSpec> next = m_model.pages();
+    auto &stamps = next[pageIndex].stamps;
+    for (auto &st : stamps) {
+        if (st.id == stampId) {
+            const qreal clampedX = std::clamp(newX, 0.0, std::max<qreal>(0.0, 1.0 - st.w));
+            const qreal clampedY = std::clamp(newY, 0.0, std::max<qreal>(0.0, 1.0 - st.h));
+            if (qFuzzyCompare(1.0 + st.x, 1.0 + clampedX) && qFuzzyCompare(1.0 + st.y, 1.0 + clampedY))
+                return;
+            pushUndoSnapshot();
+            st.x = clampedX;
+            st.y = clampedY;
+            applyPages(next, pageIndex, {});
+            return;
+        }
+    }
+}
+
+void Backend::resizeStamp(int pageIndex, int stampId, qreal newW, qreal newH, qreal newFontSizePt) {
+    if (m_busy || pageIndex < 0 || pageIndex >= m_model.count())
+        return;
+    QList<pdfops::PageSpec> next = m_model.pages();
+    auto &stamps = next[pageIndex].stamps;
+    for (auto &st : stamps) {
+        if (st.id == stampId) {
+            const qreal w = std::clamp(newW, 0.02, 1.0 - st.x);
+            const qreal h = std::clamp(newH, 0.02, 1.0 - st.y);
+            pushUndoSnapshot();
+            st.w = w;
+            st.h = h;
+            if (newFontSizePt >= 6.0)
+                st.fontSizePt = std::clamp(newFontSizePt, 6.0, 72.0);
+            applyPages(next, pageIndex, {});
+            return;
+        }
+    }
+}
+
+void Backend::updateStampText(int pageIndex, int stampId, const QString &text) {
+    if (m_busy || pageIndex < 0 || pageIndex >= m_model.count())
+        return;
+    QList<pdfops::PageSpec> next = m_model.pages();
+    auto &stamps = next[pageIndex].stamps;
+    for (auto &st : stamps) {
+        if (st.id == stampId) {
+            if (st.text == text)
+                return;
+            pushUndoSnapshot();
+            st.text = text;
+            applyPages(next, pageIndex, {});
+            return;
+        }
+    }
+}
+
+void Backend::removeStamp(int pageIndex, int stampId) {
+    if (m_busy || pageIndex < 0 || pageIndex >= m_model.count())
+        return;
+    QList<pdfops::PageSpec> next = m_model.pages();
+    auto &stamps = next[pageIndex].stamps;
+    for (int i = 0; i < stamps.size(); ++i) {
+        if (stamps[i].id == stampId) {
+            pushUndoSnapshot();
+            stamps.removeAt(i);
+            if (m_selectedStampId == stampId) {
+                m_selectedStampId = -1;
+                emit signModeChanged();
+            }
+            applyPages(next, pageIndex, {});
+            return;
+        }
+    }
+}
+
+void Backend::deleteSelectedStamp() {
+    if (m_selectedStampId < 0)
+        return;
+    const auto &cur = m_model.pages();
+    for (int p = 0; p < cur.size(); ++p) {
+        for (const auto &st : cur[p].stamps) {
+            if (st.id == m_selectedStampId) {
+                removeStamp(p, m_selectedStampId);
+                return;
+            }
+        }
+    }
+}
+
+bool Backend::saveDrawnSignature(const QString &name, QObject *padObject) {
+    auto *pad = qobject_cast<SignaturePad *>(padObject);
+    if (!pad || pad->empty()) {
+        setStatusBuilder([] { return tr("Draw a signature before saving."); }, true);
+        return false;
+    }
+    QString err;
+    const QString clean = name.trimmed().isEmpty() ? tr("Signature") : name.trimmed();
+    if (!m_signatures->saveImage(clean, pad->renderImage(), &err)) {
+        setStatusBuilder([err] { return err; }, true);
+        return false;
+    }
+    setActiveSignatureName(clean);
+    setStatusBuilder([clean] { return tr("Saved signature %1").arg(clean); });
+    return true;
+}
+
+bool Backend::saveTypedSignature(const QString &name, const QString &text, const QString &colorHex) {
+    QString err;
+    const QString clean = name.trimmed().isEmpty() ? text.trimmed() : name.trimmed();
+    if (!m_signatures->createTyped(clean, text, QColor(colorHex), &err)) {
+        setStatusBuilder([err] { return err; }, true);
+        return false;
+    }
+    setActiveSignatureName(clean);
+    setStatusBuilder([clean] { return tr("Saved signature %1").arg(clean); });
+    return true;
+}
+
+void Backend::requestImportSignatureImage(const QString &name) {
+    if (!m_picker)
+        return;
+    m_pendingImportSigName = name.trimmed();
+    m_picker->openImage(tr("Import Signature Image"), suggestedFolder(), QStringLiteral("import_signature"));
+}
+
 void Backend::rotateSelected(int deltaDegrees) {
     if (m_busy)
         return;
@@ -434,8 +751,16 @@ void Backend::rotateSelected(int deltaDegrees) {
 
     pushUndoSnapshot();
     QList<pdfops::PageSpec> next = m_model.pages();
-    for (int idx : targets)
+    for (int idx : targets) {
         next[idx].extraRotation = pdfops::normalizeRotation(next[idx].extraRotation + deltaDegrees);
+        for (auto &st : next[idx].stamps) {
+            const QRectF r = pdfops::rotateNormalizedRect({st.x, st.y, st.w, st.h}, deltaDegrees);
+            st.x = r.x();
+            st.y = r.y();
+            st.w = r.width();
+            st.h = r.height();
+        }
+    }
 
     QSet<int> keepSel;
     for (int idx : m_model.selectedIndices())
@@ -452,6 +777,13 @@ void Backend::rotateAt(int index, int deltaDegrees) {
     pushUndoSnapshot();
     QList<pdfops::PageSpec> next = m_model.pages();
     next[index].extraRotation = pdfops::normalizeRotation(next[index].extraRotation + deltaDegrees);
+    for (auto &st : next[index].stamps) {
+        const QRectF r = pdfops::rotateNormalizedRect({st.x, st.y, st.w, st.h}, deltaDegrees);
+        st.x = r.x();
+        st.y = r.y();
+        st.w = r.width();
+        st.h = r.height();
+    }
     QSet<int> keepSel;
     for (int idx : m_model.selectedIndices())
         keepSel.insert(next[idx].id);
@@ -762,7 +1094,7 @@ void Backend::saveToPath(const QString &path, bool updateWorkspaceTarget, bool q
     if (m_busy || empty() || path.isEmpty())
         return;
 
-    const QList<pdfops::PageSpec> pagesCopy = m_model.pages();
+    const QList<pdfops::PageSpec> pagesCopy = resolveStampImages(m_model.pages());
     const QString fileName = QFileInfo(path).fileName();
     setBusyBuilder(true, [fileName] { return tr("Saving %1…").arg(fileName); });
 
@@ -801,11 +1133,12 @@ void Backend::extractToPath(const QString &path, const QList<pdfops::PageSpec> &
     if (m_busy || subset.isEmpty() || path.isEmpty())
         return;
 
+    const QList<pdfops::PageSpec> subsetCopy = resolveStampImages(subset);
     const QString fileName = QFileInfo(path).fileName();
     setBusyBuilder(true, [fileName] { return tr("Extracting to %1…").arg(fileName); });
 
     auto locker = std::make_shared<QEventLoopLocker>();
-    QThread *worker = QThread::create([this, subset, path, locker]() {
+    QThread *worker = QThread::create([this, subset = subsetCopy, path, locker]() {
         QString err;
         const bool ok = pdfops::writePdf(subset, path, &err);
         const qint64 bytes = ok ? QFileInfo(path).size() : 0;
@@ -834,7 +1167,7 @@ void Backend::compressToPath(const QString &path, const QString &preset) {
     if (m_busy || empty() || path.isEmpty())
         return;
 
-    const QList<pdfops::PageSpec> pagesCopy = m_model.pages();
+    const QList<pdfops::PageSpec> pagesCopy = resolveStampImages(m_model.pages());
     const QString fileName = QFileInfo(path).fileName();
     setBusyBuilder(true, [fileName] { return tr("Compressing %1…").arg(fileName); });
 
@@ -877,7 +1210,7 @@ void Backend::splitToDirectory(const QString &directory, const QList<QList<int>>
     if (m_busy || empty() || directory.isEmpty() || groups.isEmpty())
         return;
 
-    const QList<pdfops::PageSpec> allPages = m_model.pages();
+    const QList<pdfops::PageSpec> allPages = resolveStampImages(m_model.pages());
     const QString stem = baseDocumentStem();
     setBusyBuilder(true, [] { return tr("Splitting PDF…"); });
 
@@ -1082,6 +1415,17 @@ void Backend::setBusyBuilder(bool busy, std::function<QString()> builder) {
     m_busyBuilder = busy ? std::move(builder) : std::function<QString()>{};
     m_busyText = (busy && m_busyBuilder) ? m_busyBuilder() : QString();
     emit busyChanged();
+}
+
+QList<pdfops::PageSpec> Backend::resolveStampImages(const QList<pdfops::PageSpec> &pages) const {
+    QList<pdfops::PageSpec> out = pages;
+    for (auto &page : out) {
+        for (auto &st : page.stamps) {
+            if (st.kind == QLatin1String("signature") && st.resolvedImage.isNull() && !st.signatureName.isEmpty())
+                st.resolvedImage = m_signatures->image(st.signatureName);
+        }
+    }
+    return out;
 }
 
 void Backend::adoptSavedFile(const QString &path) {

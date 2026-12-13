@@ -3,13 +3,14 @@
 ![Sheaf — Read Mode](docs/screenshot-read.png)
 ![Sheaf — Pages Mode](docs/screenshot.png)
 
-**Sheaf** is a native PDF viewer and page workbench for [Omarchy](https://omarchy.org): read, search, copy text, navigate outlines, merge PDFs and images, reorder pages by keyboard or drag-and-drop, rotate, duplicate, delete, extract, split, and compress locally — without uploading private files or modifying originals.
+**Sheaf** is a native PDF viewer, signer, and page workbench for [Omarchy](https://omarchy.org): read, search, sign & fill forms, copy text, navigate outlines, merge PDFs and images, reorder pages by keyboard or drag-and-drop, rotate, duplicate, delete, extract, split, and compress locally — without uploading private files or modifying originals.
 
 Built in C++20 and Qt Quick on `poppler-qt6`, `libqpdf`, and Ghostscript (`gs`), following the active Omarchy theme, Hyprland corner rounding, and system language live.
 
 ## Features
 
 - **Everyday PDF reader (`Read` mode):** Opening a single PDF launches straight into a fast continuous vertical reader with dynamic crisp zoom (`50%–300%`, `Ctrl+Wheel`, Fit Width / Fit Page), collapsible **Outline / Table of Contents** (`T`), full-document async **`Ctrl+F` search** with accent match highlights, **drag-to-select text + `Ctrl+C` copy**, and quick **Go to page** (`G`).
+- **Built-in Sign & Fill (`S`):** Draw a signature with mouse/trackpad, type a styled signature, or import a PNG/scan (auto-strips paper background), plus reuse any signatures already saved by Omarchy's Signed app. Click anywhere to place **Signatures**, editable **Text**, **Today's Date**, or vector **Checkmarks (`✓`)**, drag to move/resize, and save as vector-sharp PDF Form XObjects without degrading underlying text.
 - **Visual page workbench (`Pages` mode):** Press `Tab` anytime to flip into the responsive thumbnail grid — drag-and-drop or keyboard-reorder pages, multi-select, rotate with instant zero-flicker feedback, duplicate, delete, or reverse page order.
 - **Mix PDFs and images:** Open or drag-and-drop multiple PDFs and images (PNG, JPEG, WebP, BMP, TIFF) into one unified document.
 - **Split & extract:** Extract selected pages into a new PDF, split right after the focused page, split one PDF per page, split every N pages, or split by custom ranges (`1-3, 4-6, 7`).
@@ -25,6 +26,7 @@ Built in C++20 and Qt Quick on `poppler-qt6`, `libqpdf`, and Ghostscript (`gs`),
 | `O` / `Ctrl+O` | Open PDFs or images |
 | `A` | Add (append) PDFs or images |
 | `Ctrl+F` | Find text in document (`Enter` / `Shift+Enter` next / previous) |
+| `S` | Toggle Sign & Fill mode (signatures, text, date, checkmarks) |
 | `T` / `G` / `F` | Toggle outline / Go to page / Toggle Fit width & Fit page |
 | `Ctrl+C` / `Ctrl+Shift+C` | Copy selected text / Copy full page text |
 | `Arrows` or `H` `J` `K` `L` | Scroll (Read) or move focus (Pages) |
@@ -54,6 +56,9 @@ sheaf split combined.pdf -o ./parts --every 2 --json
 sheaf split combined.pdf -o ./parts --ranges "1-3, 4-6, 7" --json
 sheaf compress scan.pdf -o small.pdf --preset ebook --json
 sheaf render report.pdf -o ./previews --pages 1-2 --width 1200 --json
+sheaf signatures --json
+sheaf sign contract.pdf -o signed.pdf --signature "Primary" --page 1 --x 0.3 --y 0.82 --json
+sheaf sign contract.pdf -o dated.pdf --date --page 1 --x 0.75 --y 0.82 --json
 sheaf skill install
 ```
 

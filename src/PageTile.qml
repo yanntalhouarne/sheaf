@@ -14,8 +14,10 @@ Item {
     required property int sourcePageNumber
     required property bool isImage
     required property int extraRotation
+    required property real widthPt
     required property real aspect
     required property bool selected
+    required property var stamps
     required property bool isCurrent
     required property bool showSourceTag
     required property int renderGeneration
@@ -132,6 +134,20 @@ Item {
                         height: 24
                         running: thumb.status === Image.Loading
                         visible: running
+                    }
+
+                    // Show placed signatures/stamps on thumbnails as well.
+                    Repeater {
+                        model: tile.stamps || []
+                        delegate: StampOverlay {
+                            required property var modelData
+                            pageIndex: tile.index
+                            stampData: modelData
+                            paperWidth: paper.width
+                            paperHeight: paper.height
+                            pageWidthPt: tile.widthPt
+                            interactive: false
+                        }
                     }
                 }
 

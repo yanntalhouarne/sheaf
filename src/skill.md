@@ -29,5 +29,9 @@ Every command below runs headless (`--json` supported, exits `0` on success or `
   `sheaf compress scan.pdf -o small.pdf --preset ebook --json`
 - Render pages to PNG:
   `sheaf render report.pdf -o ./previews --pages 1-2 --width 1200 --json`
+- List saved signatures or stamp a signature / date / text / checkmark onto a PDF:
+  `sheaf signatures --json`
+  `sheaf sign contract.pdf -o signed.pdf --signature "Yann" --page 1 --x 0.3 --y 0.82 --json`
+  `sheaf sign contract.pdf -o dated.pdf --date --page 1 --x 0.75 --y 0.82 --json`
 - Open in the GUI:
   `sheaf open report.pdf`

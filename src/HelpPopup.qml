@@ -41,6 +41,7 @@ Popup {
                 { keys: "Tab", action: qsTr("Switch between Pages and Read modes") },
                 { keys: "O / A", action: qsTr("Open or add PDFs and images") },
                 { keys: "Ctrl+F", action: qsTr("Find text in document") },
+                { keys: "S", action: qsTr("Toggle Sign & Fill mode") },
                 { keys: "T / G / F", action: qsTr("Outline / Go to page / Fit width or page") },
                 { keys: "Ctrl+C / Ctrl+Shift+C", action: qsTr("Copy selected text / Copy full page text") },
                 { keys: "Arrows / HJKL", action: qsTr("Scroll or move focus across pages") },

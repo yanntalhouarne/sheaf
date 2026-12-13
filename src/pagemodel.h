@@ -23,7 +23,8 @@ public:
         WidthPtRole,
         HeightPtRole,
         AspectRole,
-        SelectedRole
+        SelectedRole,
+        StampsRole
     };
     Q_ENUM(Role)
 

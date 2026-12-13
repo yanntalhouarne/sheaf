@@ -23,6 +23,7 @@
 #include "filepicker.h"
 #include "pageprovider.h"
 #include "pdfops.h"
+#include "signatures.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -228,6 +229,7 @@ public:
     QList<QUrl> nextOpenUrls;
     QUrl nextSaveUrl;
     QUrl nextFolderUrl;
+    QUrl nextImageUrl;
     QString lastSaveTag;
     QString lastFolderTag;
     int saveCalls = 0;
@@ -251,6 +253,11 @@ public:
         if (!nextFolderUrl.isEmpty())
             emit folderSelected(nextFolderUrl, tag);
     }
+
+    void openImage(const QString &, const QString &, const QString &tag) override {
+        if (!nextImageUrl.isEmpty())
+            emit imageSelected(nextImageUrl, tag);
+    }
 };
 
 } // namespace
@@ -259,7 +266,78 @@ class SheafTests : public QObject {
     Q_OBJECT
 
 private slots:
-    void initTestCase() { QQuickStyle::setStyle("Material"); }
+    void initTestCase() {
+        QQuickStyle::setStyle("Material");
+        qmlRegisterType<SignaturePad>("Sheaf", 1, 0, "SignaturePad");
+    }
+
+    void signatureLibraryAndVectorPdfStamping() {
+        QTemporaryDir dir;
+        const QString pdfPath = dir.filePath("contract.pdf");
+        QVERIFY(makeSamplePdf(pdfPath, 2));
+
+        // Test paper-background ink extraction on a white-paper scan.
+        QImage scan(240, 100, QImage::Format_RGB32);
+        scan.fill(Qt::white);
+        QPainter sp(&scan);
+        sp.setPen(QPen(QColor("#111827"), 5));
+        sp.drawLine(30, 60, 200, 40);
+        sp.end();
+        const QImage extracted = SignatureLibrary::extractInkFromPaper(scan);
+        QVERIFY(!extracted.isNull());
+        QCOMPARE(qAlpha(extracted.pixel(0, 0)), 0); // Transparent margin
+
+        // Test SignatureLibrary typed signature + pad drawing.
+        SignatureLibrary lib(dir.filePath("sigs"), false);
+        QString err;
+        QVERIFY2(lib.createTyped("Primary", "Alex Morgan", QColor("#1d4ed8"), &err), qPrintable(err));
+        QCOMPARE(lib.signatures().size(), 1);
+        QVERIFY(!lib.image("Primary").isNull());
+
+        SignaturePad pad;
+        pad.setWidth(300);
+        pad.setHeight(120);
+        pad.beginStroke(20, 70);
+        pad.addPoint(120, 40);
+        pad.addPoint(240, 80);
+        pad.endStroke();
+        QVERIFY(!pad.empty());
+        QVERIFY(!pad.renderImage().isNull());
+
+        FakeFilePicker picker;
+        PageProvider provider;
+        Backend backend(&picker, &provider, &lib);
+        QVERIFY(backend.openPaths({pdfPath}, false));
+        QVERIFY(!backend.dirty());
+
+        // Place signature, text, date, and checkmark on page 0; move & edit; save atomically.
+        backend.setSignMode(true);
+        const int sigId = backend.placeSignature(0, 0.35, 0.80);
+        QVERIFY(sigId > 0);
+        const int textId = backend.placeText(0, 0.72, 0.80, "Approved 2026");
+        QVERIFY(textId > 0);
+        const int dateId = backend.placeDate(0, 0.72, 0.88);
+        QVERIFY(dateId > 0);
+        const int chkId = backend.placeCheck(0, 0.15, 0.80);
+        QVERIFY(chkId > 0);
+        QVERIFY(backend.dirty());
+
+        backend.moveStamp(0, sigId, 0.25, 0.76);
+        backend.updateStampText(0, textId, "Verified Stamp Text");
+
+        const QString signedOut = dir.filePath("contract-signed.pdf");
+        picker.nextSaveUrl = QUrl::fromLocalFile(signedOut);
+        backend.requestSave(false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.busy() && QFileInfo::exists(signedOut), 10000);
+        QVERIFY(!backend.dirty());
+
+        // Stamped text is real searchable vector text inside the saved PDF!
+        auto outInfo = pdfops::inspectFile(signedOut, &err);
+        QVERIFY2(outInfo.has_value(), qPrintable(err));
+        QCOMPARE(outInfo->pages.size(), 2);
+        const QString outText = pdfops::extractPageText(outInfo->pages[0]);
+        QVERIFY2(outText.contains("Verified Stamp Text"), qPrintable(outText));
+    }
 
     void pdfOpsInspectMergeDuplicateRotateAndInPlaceSave() {
         QTemporaryDir dir;
@@ -659,8 +737,9 @@ private slots:
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         FakeFilePicker picker;
+        SignatureLibrary lib(dir.filePath("sigs"), false);
         auto *provider = new PageProvider();
-        Backend backend(&picker, provider);
+        Backend backend(&picker, provider, &lib);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -669,6 +748,7 @@ private slots:
                 warnings << error.toString();
         });
         engine.addImageProvider("pages", provider);
+        engine.addImageProvider("signatures", new SignatureImageProvider(&lib));
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
@@ -720,6 +800,18 @@ private slots:
         QTRY_VERIFY(goToDlg->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!goToDlg->property("visible").toBool());
+
+        // S toggles Sign & Fill mode; placing text/date/check updates overlays cleanly.
+        auto *signBar = item(window->contentItem(), "signBar");
+        QVERIFY(signBar);
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_VERIFY(backend.signMode() && signBar->isVisible());
+        QVERIFY(backend.placeText(0, 0.5, 0.75, "Demo note") > 0);
+        QVERIFY(backend.placeCheck(0, 0.2, 0.75) > 0);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(!backend.dirty());
+        backend.setSignMode(false);
 
         // Tab switches cleanly from Read mode into Pages organizer grid.
         QTest::keyClick(window, Qt::Key_Tab);

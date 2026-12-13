@@ -18,10 +18,12 @@ public:
     virtual void savePdf(const QUrl &suggestedUrl, const QString &title,
                          const QString &acceptLabel, const QString &tag) = 0;
     virtual void chooseFolder(const QString &title, const QString &startFolder, const QString &tag) = 0;
+    virtual void openImage(const QString &title, const QString &startFolder, const QString &tag) = 0;
 
 signals:
     void inputsSelected(const QList<QUrl> &urls, bool append);
     void saveSelected(const QUrl &url, const QString &tag);
     void folderSelected(const QUrl &url, const QString &tag);
+    void imageSelected(const QUrl &url, const QString &tag);
     void failed(const QString &message);
 };

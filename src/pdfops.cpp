@@ -4,10 +4,12 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QImageReader>
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPdfWriter>
 #include <QProcess>
 #include <QRegularExpression>
@@ -95,6 +97,145 @@ QByteArray imageToSinglePagePdf(const QString &imagePath, qreal widthPt, qreal h
     QPainter painter(&writer);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
     painter.drawImage(QRect(0, 0, writer.width(), writer.height()), image);
+    painter.end();
+    buffer.close();
+    return pdfBytes;
+}
+
+// Page visible geometry (CropBox clipped to MediaBox, rotated by /Rotate).
+// Form XObject stamping matrix adapted from Omarchy's Signed (MIT License).
+struct PageGeometry {
+    double llx = 0, lly = 0, urx = 612, ury = 792;
+    int rotate = 0;
+
+    double width() const { return urx - llx; }
+    double height() const { return ury - lly; }
+    QSizeF displaySize() const {
+        return (rotate % 180 != 0) ? QSizeF(height(), width()) : QSizeF(width(), height());
+    }
+};
+
+QPDFObjectHandle::Rectangle boxRect(QPDFObjectHandle box) {
+    if (box.isRectangle()) {
+        const auto r = box.getArrayAsRectangle();
+        return {std::min(r.llx, r.urx), std::min(r.lly, r.ury), std::max(r.llx, r.urx), std::max(r.lly, r.ury)};
+    }
+    return {0, 0, 612, 792};
+}
+
+PageGeometry readPageGeometry(QPDFPageObjectHelper &page) {
+    const auto media = boxRect(page.getMediaBox());
+    const auto crop = boxRect(page.getCropBox());
+
+    PageGeometry g;
+    g.llx = std::max(media.llx, crop.llx);
+    g.lly = std::max(media.lly, crop.lly);
+    g.urx = std::min(media.urx, crop.urx);
+    g.ury = std::min(media.ury, crop.ury);
+    if (g.urx <= g.llx || g.ury <= g.lly) {
+        g.llx = media.llx;
+        g.lly = media.lly;
+        g.urx = media.urx;
+        g.ury = media.ury;
+    }
+
+    const auto rotAttr = page.getAttribute("/Rotate", false);
+    if (rotAttr.isInteger()) {
+        const int deg = ((rotAttr.getIntValueAsInt() % 360) + 360) % 360;
+        if (deg % 90 == 0)
+            g.rotate = deg;
+    }
+    return g;
+}
+
+QString overlayMatrix(const PageGeometry &g, double overlayHeight) {
+    double a = 1, b = 0, c = 0, d = 1, e = g.llx, f = g.ury - overlayHeight;
+    switch (g.rotate) {
+    case 90:  a = 0;  b = 1;  c = -1; d = 0;  e = g.llx + overlayHeight; f = g.lly;                 break;
+    case 180: a = -1; b = 0;  c = 0;  d = -1; e = g.urx;                 f = g.lly + overlayHeight; break;
+    case 270: a = 0;  b = -1; c = 1;  d = 0;  e = g.urx - overlayHeight; f = g.ury;                 break;
+    default:  break;
+    }
+    auto fmt = [](double v) { return QString::number(v, 'f', 4); };
+    return QStringLiteral("%1 %2 %3 %4 %5 %6").arg(fmt(a), fmt(b), fmt(c), fmt(d), fmt(e), fmt(f));
+}
+
+QByteArray renderStampOverlayPdf(const QList<PageSpec> &pages, const QList<PageGeometry> &geoms,
+                                 QList<int> *stampedIndices) {
+    stampedIndices->clear();
+    for (int i = 0; i < pages.size() && i < geoms.size(); ++i) {
+        if (!pages.at(i).stamps.isEmpty())
+            stampedIndices->append(i);
+    }
+    if (stampedIndices->isEmpty())
+        return {};
+
+    auto makePageSize = [&](int pageIdx) {
+        const QSizeF sz = geoms.at(pageIdx).displaySize();
+        return QPageSize(QSizeF(std::ceil(sz.width()), std::ceil(sz.height())), QPageSize::Point,
+                         QString(), QPageSize::ExactMatch);
+    };
+
+    QByteArray pdfBytes;
+    QBuffer buffer(&pdfBytes);
+    if (!buffer.open(QIODevice::WriteOnly))
+        return {};
+
+    QPdfWriter writer(&buffer);
+    writer.setResolution(72);
+    writer.setPageMargins(QMarginsF(0, 0, 0, 0));
+    writer.setPageSize(makePageSize(stampedIndices->first()));
+    writer.setCreator(QStringLiteral("Sheaf"));
+
+    QPainter painter(&writer);
+    if (!painter.isActive())
+        return {};
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    painter.setRenderHint(QPainter::LosslessImageRendering, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    for (int k = 0; k < stampedIndices->size(); ++k) {
+        const int pageIdx = stampedIndices->at(k);
+        if (k > 0) {
+            writer.setPageSize(makePageSize(pageIdx));
+            writer.newPage();
+        }
+        const QSizeF disp = geoms.at(pageIdx).displaySize();
+        for (const PageStamp &st : pages.at(pageIdx).stamps) {
+            const QRectF target(st.x * disp.width(), st.y * disp.height(),
+                                st.w * disp.width(), st.h * disp.height());
+            const QColor ink(st.colorHex.isEmpty() ? QStringLiteral("#111827") : st.colorHex);
+
+            if (st.kind == QLatin1String("signature") && !st.resolvedImage.isNull()) {
+                const QSizeF imgSz = st.resolvedImage.size();
+                if (imgSz.width() > 0 && imgSz.height() > 0) {
+                    const qreal scale = std::min(target.width() / imgSz.width(), target.height() / imgSz.height());
+                    const qreal drawW = imgSz.width() * scale;
+                    const qreal drawH = imgSz.height() * scale;
+                    const QRectF fitted(target.center().x() - drawW * 0.5,
+                                        target.center().y() - drawH * 0.5, drawW, drawH);
+                    painter.drawImage(fitted, st.resolvedImage);
+                }
+            } else if (st.kind == QLatin1String("check")) {
+                QPainterPath path;
+                path.moveTo(target.left() + target.width() * 0.16, target.top() + target.height() * 0.54);
+                path.lineTo(target.left() + target.width() * 0.42, target.top() + target.height() * 0.80);
+                path.lineTo(target.left() + target.width() * 0.86, target.top() + target.height() * 0.22);
+                const qreal strokeW = std::clamp(std::min(target.width(), target.height()) * 0.14, 1.4, 5.0);
+                painter.setPen(QPen(ink, strokeW, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawPath(path);
+            } else if (st.kind == QLatin1String("text") && !st.text.trimmed().isEmpty()) {
+                QFont font(QStringLiteral("Sans Serif"));
+                // At 72 DPI, pixelSize matches PDF points 1:1.
+                font.setPixelSize(std::clamp(static_cast<int>(std::llround(st.fontSizePt)), 6, 96));
+                painter.setFont(font);
+                painter.setPen(ink);
+                painter.drawText(target, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, st.text);
+            }
+        }
+    }
     painter.end();
     buffer.close();
     return pdfBytes;
@@ -543,8 +684,50 @@ bool writePdf(const QList<PageSpec> &pages, const QString &outputPath, QString *
         }
 
         // Prune resources from unreferenced pages when extracting subsets.
-        for (auto &page : outPages.getAllPages())
+        auto destPages = outPages.getAllPages();
+        for (auto &page : destPages)
             page.removeUnreferencedResources();
+
+        // Stamp signatures, text, dates, and checkmarks as crisp PDF Form XObjects
+        // without rasterizing or degrading the underlying vector PDF content.
+        QList<PageGeometry> geoms;
+        geoms.reserve(static_cast<int>(destPages.size()));
+        for (auto &page : destPages)
+            geoms.append(readPageGeometry(page));
+
+        QList<int> stampedIndices;
+        const QByteArray overlayBytes = renderStampOverlayPdf(pages, geoms, &stampedIndices);
+        QPDF overlayDoc;
+        if (!overlayBytes.isEmpty() && !stampedIndices.isEmpty()) {
+            overlayDoc.processMemoryFile("sheaf-overlay.pdf", overlayBytes.constData(),
+                                         static_cast<size_t>(overlayBytes.size()));
+            auto overlayPages = QPDFPageDocumentHelper(overlayDoc).getAllPages();
+            for (int k = 0; k < stampedIndices.size() && static_cast<size_t>(k) < overlayPages.size(); ++k) {
+                const int pageIdx = stampedIndices.at(k);
+                QPDFPageObjectHelper &destPage = destPages.at(static_cast<size_t>(pageIdx));
+                QPDFPageObjectHelper &ovPage = overlayPages.at(static_cast<size_t>(k));
+                const auto ovBox = boxRect(ovPage.getMediaBox());
+                const double ovHeight = ovBox.ury - ovBox.lly;
+
+                QPDFObjectHandle form = outDoc.copyForeignObject(ovPage.getFormXObjectForPage(false));
+                QPDFObjectHandle pageObj = destPage.getObjectHandle();
+                QPDFObjectHandle resources = pageObj.getKey("/Resources");
+                resources = resources.isDictionary() ? resources.shallowCopy() : QPDFObjectHandle::newDictionary();
+                QPDFObjectHandle xobjects = resources.getKey("/XObject");
+                xobjects = xobjects.isDictionary() ? xobjects.shallowCopy() : QPDFObjectHandle::newDictionary();
+                int suffix = 0;
+                const std::string resName = resources.getUniqueResourceName("/SheafFx", suffix);
+                xobjects.replaceKey(resName, form);
+                resources.replaceKey("/XObject", xobjects);
+                pageObj.replaceKey("/Resources", resources);
+
+                destPage.addPageContents(QPDFObjectHandle::newStream(&outDoc, "q\n"), true);
+                const QString cmd = QStringLiteral("\nQ\nq %1 cm %2 Do Q\n")
+                                        .arg(overlayMatrix(geoms.at(pageIdx), ovHeight),
+                                             QString::fromStdString(resName));
+                destPage.addPageContents(QPDFObjectHandle::newStream(&outDoc, cmd.toStdString()), false);
+            }
+        }
 
         QSaveFile saveFile(outputPath);
         saveFile.setDirectWriteFallback(false);

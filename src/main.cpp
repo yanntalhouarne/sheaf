@@ -17,6 +17,7 @@
 #include "cli.h"
 #include "pageprovider.h"
 #include "portalfilepicker.h"
+#include "signatures.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -35,7 +36,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("sheaf"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral("0.2.0"));
 
     // Matches the window to sheaf.desktop so the compositor (Wayland app_id)
     // and launcher pick up the installed icon.
@@ -56,6 +57,7 @@ int main(int argc, char *argv[]) {
         args.removeAt(1);
 
     QQuickStyle::setStyle(QStringLiteral("Material"));
+    qmlRegisterType<SignaturePad>("Sheaf", 1, 0, "SignaturePad");
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
@@ -64,15 +66,17 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     PortalFilePicker picker;
+    SignatureLibrary signatures;
     auto *provider = new PageProvider();
-    Backend backend(&picker, provider);
+    Backend backend(&picker, provider, &signatures);
     QObject::connect(&translator, &Translator::changed, &backend, &Backend::retranslate);
     QObject::connect(&backend, &Backend::readyToQuit, &app, &QCoreApplication::quit);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
-    // Engine takes ownership of the image provider.
+    // Engine takes ownership of the image providers.
     engine.addImageProvider(QStringLiteral("pages"), provider);
+    engine.addImageProvider(QStringLiteral("signatures"), new SignatureImageProvider(&signatures));
     engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
     engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
     engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);

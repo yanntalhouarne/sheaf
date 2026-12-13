@@ -39,6 +39,25 @@ QVariant PageModel::data(const QModelIndex &index, int role) const {
         return effH > 0.0 ? (effW / effH) : (612.0 / 792.0);
     case SelectedRole:
         return m_selectedIds.contains(page.id);
+    case StampsRole: {
+        QVariantList list;
+        list.reserve(page.stamps.size());
+        for (const auto &st : page.stamps) {
+            list.append(QVariantMap{
+                {QStringLiteral("id"), st.id},
+                {QStringLiteral("kind"), st.kind},
+                {QStringLiteral("signatureName"), st.signatureName},
+                {QStringLiteral("text"), st.text},
+                {QStringLiteral("x"), st.x},
+                {QStringLiteral("y"), st.y},
+                {QStringLiteral("w"), st.w},
+                {QStringLiteral("h"), st.h},
+                {QStringLiteral("fontSizePt"), st.fontSizePt},
+                {QStringLiteral("colorHex"), st.colorHex},
+            });
+        }
+        return list;
+    }
     default:
         return {};
     }
@@ -57,6 +76,7 @@ QHash<int, QByteArray> PageModel::roleNames() const {
         {HeightPtRole, "heightPt"},
         {AspectRole, "aspect"},
         {SelectedRole, "selected"},
+        {StampsRole, "stamps"},
     };
 }
 

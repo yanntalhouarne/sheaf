@@ -13,6 +13,7 @@
 
 #include "pagemodel.h"
 #include "pdfops.h"
+#include "signatures.h"
 
 class FilePicker;
 class PageProvider;
@@ -20,10 +21,16 @@ class PageProvider;
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(PageModel *pages READ pages CONSTANT)
+    Q_PROPERTY(SignatureLibrary *signatures READ signatures CONSTANT)
     Q_PROPERTY(int pageCount READ pageCount NOTIFY stateChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     Q_PROPERTY(int currentIndex READ currentIndex WRITE setCurrentIndex NOTIFY currentIndexChanged)
     Q_PROPERTY(bool readMode READ readMode WRITE setReadMode NOTIFY readModeChanged)
+    Q_PROPERTY(bool signMode READ signMode WRITE setSignMode NOTIFY signModeChanged)
+    Q_PROPERTY(QString activeSignatureName READ activeSignatureName WRITE setActiveSignatureName NOTIFY signModeChanged)
+    Q_PROPERTY(QString activeStampTool READ activeStampTool WRITE setActiveStampTool NOTIFY signModeChanged)
+    Q_PROPERTY(QString activeInkColor READ activeInkColor WRITE setActiveInkColor NOTIFY signModeChanged)
+    Q_PROPERTY(int selectedStampId READ selectedStampId WRITE setSelectedStampId NOTIFY signModeChanged)
     Q_PROPERTY(bool empty READ empty NOTIFY stateChanged)
     Q_PROPERTY(bool dirty READ dirty NOTIFY stateChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY stateChanged)
@@ -55,9 +62,11 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantMap matchRectsByPage READ matchRectsByPage NOTIFY searchChanged)
 
 public:
-    explicit Backend(FilePicker *picker = nullptr, PageProvider *provider = nullptr, QObject *parent = nullptr);
+    explicit Backend(FilePicker *picker = nullptr, PageProvider *provider = nullptr,
+                     SignatureLibrary *signatures = nullptr, QObject *parent = nullptr);
 
     PageModel *pages() { return &m_model; }
+    SignatureLibrary *signatures() const { return m_signatures; }
     int pageCount() const { return m_model.count(); }
     int selectedCount() const { return m_model.selectedCount(); }
     int currentIndex() const { return m_currentIndex; }
@@ -65,6 +74,16 @@ public:
 
     bool readMode() const { return m_readMode; }
     void setReadMode(bool enabled);
+    bool signMode() const { return m_signMode; }
+    void setSignMode(bool enabled);
+    QString activeSignatureName() const { return m_activeSignatureName; }
+    void setActiveSignatureName(const QString &name);
+    QString activeStampTool() const { return m_activeStampTool; }
+    void setActiveStampTool(const QString &tool);
+    QString activeInkColor() const { return m_activeInkColor; }
+    void setActiveInkColor(const QString &colorHex);
+    int selectedStampId() const { return m_selectedStampId; }
+    void setSelectedStampId(int stampId);
 
     bool empty() const { return m_model.count() == 0; }
     bool dirty() const;
@@ -114,6 +133,21 @@ public:
     Q_INVOKABLE bool copyTextRegion(int pageIndex, qreal nx, qreal ny, qreal nw, qreal nh);
     Q_INVOKABLE bool copyCurrentPageText();
 
+    // Sign & Fill: signatures, text, dates, and checkmarks (all undoable)
+    Q_INVOKABLE int placeSignature(int pageIndex, qreal centerX = -1.0, qreal centerY = -1.0);
+    Q_INVOKABLE int placeText(int pageIndex, qreal centerX = -1.0, qreal centerY = -1.0, const QString &initialText = {});
+    Q_INVOKABLE int placeDate(int pageIndex, qreal centerX = -1.0, qreal centerY = -1.0);
+    Q_INVOKABLE int placeCheck(int pageIndex, qreal centerX = -1.0, qreal centerY = -1.0);
+    Q_INVOKABLE int placeActiveToolAt(int pageIndex, qreal centerX, qreal centerY);
+    Q_INVOKABLE void moveStamp(int pageIndex, int stampId, qreal newX, qreal newY);
+    Q_INVOKABLE void resizeStamp(int pageIndex, int stampId, qreal newW, qreal newH, qreal newFontSizePt = 0.0);
+    Q_INVOKABLE void updateStampText(int pageIndex, int stampId, const QString &text);
+    Q_INVOKABLE void removeStamp(int pageIndex, int stampId);
+    Q_INVOKABLE void deleteSelectedStamp();
+    Q_INVOKABLE bool saveDrawnSignature(const QString &name, QObject *padObject);
+    Q_INVOKABLE bool saveTypedSignature(const QString &name, const QString &text, const QString &colorHex);
+    Q_INVOKABLE void requestImportSignatureImage(const QString &name);
+
     // Page editing (all undoable)
     Q_INVOKABLE void rotateSelected(int deltaDegrees);
     Q_INVOKABLE void rotateAt(int index, int deltaDegrees);
@@ -159,6 +193,7 @@ signals:
     void selectionChanged();
     void currentIndexChanged();
     void readModeChanged();
+    void signModeChanged();
     void pageJumpRequested(int index);
     void outlineChanged();
     void searchChanged();
@@ -191,20 +226,29 @@ private:
     void setStatusBuilder(std::function<QString()> builder, bool isError = false);
     void setBusyBuilder(bool busy, std::function<QString()> builder = {});
     void adoptSavedFile(const QString &path);
+    QList<pdfops::PageSpec> resolveStampImages(const QList<pdfops::PageSpec> &pages) const;
     std::optional<QList<QList<int>>> buildSplitGroups(const QString &mode, int everyN,
                                                       const QString &rangesSpec, QString *error) const;
 
     FilePicker *m_picker = nullptr;
     PageProvider *m_provider = nullptr;
+    SignatureLibrary *m_signatures = nullptr;
     PageModel m_model;
     QList<pdfops::PageSpec> m_savedPages;
     QList<Snapshot> m_undoStack;
     QList<Snapshot> m_redoStack;
 
     int m_nextPageId = 1;
+    int m_nextStampId = 1;
     int m_currentIndex = -1;
     int m_anchorIndex = 0;
     bool m_readMode = false;
+    bool m_signMode = false;
+    QString m_activeSignatureName;
+    QString m_activeStampTool;
+    QString m_activeInkColor = QStringLiteral("#111827");
+    int m_selectedStampId = -1;
+    QString m_pendingImportSigName;
 
     QString m_primarySourcePath;
     QString m_savedPath;

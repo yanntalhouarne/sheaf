@@ -39,8 +39,8 @@ ApplicationWindow {
     property string pendingConfirmAction: ""
 
     readonly property bool dialogOpen: helpPopup.opened || compressDialog.opened || splitDialog.opened
-        || confirmDialog.opened || goToPageDialog.opened
-    readonly property bool typing: dialogOpen || readerView.searchFocused
+        || confirmDialog.opened || goToPageDialog.opened || signatureDialog.opened
+    readonly property bool typing: dialogOpen || readerView.searchFocused || readerView.editingStampText
     readonly property bool gridKeysEnabled: !typing && !backend.readMode
     readonly property bool readKeysEnabled: !typing && backend.readMode
 
@@ -95,7 +95,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "?"
         enabled: !compressDialog.opened && !splitDialog.opened && !confirmDialog.opened
-            && !goToPageDialog.opened && !readerView.searchFocused
+            && !goToPageDialog.opened && !signatureDialog.opened && !readerView.searchFocused && !readerView.editingStampText
         onActivated: helpPopup.opened ? helpPopup.close() : helpPopup.open()
     }
     Shortcut {
@@ -191,6 +191,16 @@ ApplicationWindow {
     // ---- Read mode shortcuts -----------------------------------------------
 
     Shortcut {
+        sequence: "S"
+        enabled: !win.typing && !backend.empty && !backend.busy
+        onActivated: backend.signMode = !backend.signMode
+    }
+    Shortcut {
+        sequences: ["Delete", "Backspace"]
+        enabled: win.readKeysEnabled && backend.signMode && backend.selectedStampId >= 0
+        onActivated: backend.deleteSelectedStamp()
+    }
+    Shortcut {
         sequence: "T"
         enabled: win.readKeysEnabled && !backend.empty
         onActivated: readerView.toggleOutline()
@@ -242,10 +252,16 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !win.dialogOpen && backend.readMode && !readerView.searchFocused
+        enabled: !win.dialogOpen && backend.readMode && !readerView.searchFocused && !readerView.editingStampText
         onActivated: {
             if (readerView.findOpen)
                 readerView.closeFind()
+            else if (backend.signMode && backend.activeStampTool !== "")
+                backend.activeStampTool = ""
+            else if (backend.signMode && backend.selectedStampId >= 0)
+                backend.selectedStampId = -1
+            else if (backend.signMode)
+                backend.signMode = false
             else if (readerView.hasSelection)
                 readerView.clearSelection()
             else
@@ -487,6 +503,15 @@ ApplicationWindow {
 
                     // Right: Context-aware actions.
                     ToolbarButton {
+                        objectName: "signButton"
+                        visible: !backend.empty && backend.readMode
+                        text: qsTr("Sign")
+                        hint: qsTr("Sign and fill PDF (S)")
+                        highlighted: backend.signMode
+                        onClicked: backend.signMode = !backend.signMode
+                    }
+
+                    ToolbarButton {
                         objectName: "outlineButton"
                         visible: !backend.empty && backend.readMode
                         text: qsTr("Outline")
@@ -725,6 +750,7 @@ ApplicationWindow {
                         id: readerView
                         objectName: "readerView"
                         rightToLeft: win.rightToLeft
+                        onOpenSignatureLibraryRequested: signatureDialog.open()
                     }
                 }
 
@@ -907,6 +933,15 @@ ApplicationWindow {
     }
 
     // ---- Dialogs & popups --------------------------------------------------
+
+    SignatureDialog {
+        id: signatureDialog
+        rightToLeft: win.rightToLeft
+        onSignatureReady: function(name) {
+            backend.activeSignatureName = name
+            backend.activeStampTool = "signature"
+        }
+    }
 
     GoToPageDialog {
         id: goToPageDialog

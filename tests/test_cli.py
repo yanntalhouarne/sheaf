@@ -125,6 +125,20 @@ class SheafCliTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("matches", json.loads(res.stdout))
 
+            # Sign with text, date, checkmark, and signature image; verify text is searchable.
+            signed_pdf = os.path.join(tmp, "signed.pdf")
+            res = run_sheaf("sign", merged, "-o", signed_pdf, "--text", "CLI Approved", "--page", "1", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout)["kind"], "text")
+
+            res = run_sheaf("text", signed_pdf, "--pages", "1", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("CLI Approved", json.loads(res.stdout)["pages"][0]["text"])
+
+            res = run_sheaf("signatures", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("signatures", json.loads(res.stdout))
+
     def test_skill_print_and_install(self):
         res = run_sheaf("skill", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)

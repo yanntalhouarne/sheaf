@@ -1,6 +1,7 @@
 #include "cli.h"
 
 #include <QCommandLineParser>
+#include <QDate>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -14,6 +15,7 @@
 #include <cstdio>
 
 #include "pdfops.h"
+#include "signatures.h"
 
 namespace {
 
@@ -538,6 +540,132 @@ int cmdSearch(const QStringList &arguments) {
     return 0;
 }
 
+int cmdSignatures(const QStringList &arguments) {
+    CliCmd cmd(QStringLiteral("signatures"), QStringLiteral("List saved signatures (including imported Signed signatures)."));
+    cmd.addJsonOption();
+    cmd.parser.process(arguments);
+
+    SignatureLibrary lib;
+    QJsonArray arr;
+    for (const QVariant &v : lib.signatures()) {
+        const QVariantMap m = v.toMap();
+        arr.append(QJsonObject{
+            {QStringLiteral("name"), m.value(QStringLiteral("name")).toString()},
+            {QStringLiteral("path"), m.value(QStringLiteral("path")).toString()},
+            {QStringLiteral("readOnly"), m.value(QStringLiteral("readOnly")).toBool()},
+        });
+        if (!cmd.isJson())
+            printLine(stdout, QString("%1  %2").arg(m.value(QStringLiteral("name")).toString(), m.value(QStringLiteral("path")).toString()));
+    }
+    if (cmd.isJson())
+        printJson({{QStringLiteral("directory"), lib.directory()}, {QStringLiteral("signatures"), arr}});
+    else if (arr.isEmpty())
+        printLine(stdout, QStringLiteral("No saved signatures yet."));
+    return 0;
+}
+
+int cmdSign(const QStringList &arguments) {
+    CliCmd cmd(QStringLiteral("sign"), QStringLiteral("Stamp a signature, text, date, or checkmark onto a PDF page."));
+    cmd.parser.addPositionalArgument(QStringLiteral("pdf"), QStringLiteral("Source PDF"), QStringLiteral("<pdf>"));
+    cmd.parser.addOption({{QStringLiteral("o"), QStringLiteral("output")}, QStringLiteral("Output PDF path"), QStringLiteral("path")});
+    cmd.parser.addOption({{QStringLiteral("p"), QStringLiteral("page")}, QStringLiteral("1-based page number (default: 1)"), QStringLiteral("n"), QStringLiteral("1")});
+    cmd.parser.addOption({QStringLiteral("signature"), QStringLiteral("Saved signature name or image path"), QStringLiteral("name")});
+    cmd.parser.addOption({QStringLiteral("text"), QStringLiteral("Text to stamp"), QStringLiteral("str")});
+    cmd.parser.addOption({QStringLiteral("date"), QStringLiteral("Stamp today's ISO date")});
+    cmd.parser.addOption({QStringLiteral("check"), QStringLiteral("Stamp a checkmark")});
+    cmd.parser.addOption({QStringLiteral("x"), QStringLiteral("Normalized horizontal position 0..1 (default: 0.5)"), QStringLiteral("num"), QStringLiteral("0.5")});
+    cmd.parser.addOption({QStringLiteral("y"), QStringLiteral("Normalized vertical position 0..1 (default: 0.78)"), QStringLiteral("num"), QStringLiteral("0.78")});
+    cmd.parser.addOption({QStringLiteral("width"), QStringLiteral("Normalized stamp width 0..1 (default: 0.26)"), QStringLiteral("num"), QStringLiteral("0.26")});
+    cmd.parser.addOption({QStringLiteral("size"), QStringLiteral("Font size in pt for text/date (default: 13)"), QStringLiteral("pt"), QStringLiteral("13")});
+    cmd.parser.addOption({QStringLiteral("color"), QStringLiteral("Ink hex color (default: #111827)"), QStringLiteral("hex"), QStringLiteral("#111827")});
+    cmd.addJsonOption();
+    cmd.parser.process(arguments);
+
+    const QString input = cmd.parser.positionalArguments().value(1);
+    const QString output = cmd.parser.value(QStringLiteral("output"));
+    if (input.isEmpty() || output.isEmpty())
+        return fail(QStringLiteral("Usage: sheaf sign <pdf> -o <out.pdf> (--signature <name> | --text <str> | --date | --check)"));
+
+    QString err;
+    auto info = pdfops::inspectFile(input, &err);
+    if (!info)
+        return fail(err);
+
+    const int pageNum = cmd.parser.value(QStringLiteral("page")).toInt();
+    if (pageNum < 1 || pageNum > info->pages.size())
+        return fail(QString("Page %1 is out of bounds (1–%2).").arg(pageNum).arg(info->pages.size()));
+
+    const qreal cx = std::clamp(cmd.parser.value(QStringLiteral("x")).toDouble(), 0.0, 1.0);
+    const qreal cy = std::clamp(cmd.parser.value(QStringLiteral("y")).toDouble(), 0.0, 1.0);
+    const qreal w = std::clamp(cmd.parser.value(QStringLiteral("width")).toDouble(), 0.02, 0.95);
+    const qreal sizePt = std::clamp(cmd.parser.value(QStringLiteral("size")).toDouble(), 6.0, 72.0);
+    const QString color = cmd.parser.value(QStringLiteral("color"));
+
+    pdfops::PageStamp st;
+    st.colorHex = color;
+    st.fontSizePt = sizePt;
+
+    const auto &targetPage = info->pages.at(pageNum - 1);
+    const qreal pageAspect = targetPage.heightPt > 0 ? (targetPage.widthPt / targetPage.heightPt) : (612.0 / 792.0);
+
+    if (cmd.parser.isSet(QStringLiteral("signature"))) {
+        const QString sigArg = cmd.parser.value(QStringLiteral("signature"));
+        SignatureLibrary lib;
+        QImage img = lib.image(sigArg);
+        if (img.isNull() && QFileInfo::exists(sigArg))
+            img = SignatureLibrary::extractInkFromPaper(QImage(sigArg));
+        if (img.isNull())
+            return fail(QString("Could not find signature '%1'.").arg(sigArg));
+        const qreal sigAspect = img.height() > 0 ? double(img.width()) / img.height() : 2.8;
+        st.kind = QStringLiteral("signature");
+        st.signatureName = sigArg;
+        st.resolvedImage = img;
+        st.w = w;
+        st.h = std::clamp((w * pageAspect) / std::max<qreal>(0.4, sigAspect), 0.03, 0.35);
+    } else if (cmd.parser.isSet(QStringLiteral("check"))) {
+        st.kind = QStringLiteral("check");
+        st.w = std::min<qreal>(w, 0.08);
+        st.h = std::clamp(st.w * pageAspect, 0.02, 0.10);
+    } else if (cmd.parser.isSet(QStringLiteral("date"))) {
+        st.kind = QStringLiteral("text");
+        st.text = QDate::currentDate().toString(Qt::ISODate);
+        st.w = w;
+        st.h = 0.045;
+    } else if (cmd.parser.isSet(QStringLiteral("text"))) {
+        st.kind = QStringLiteral("text");
+        st.text = cmd.parser.value(QStringLiteral("text"));
+        st.w = w;
+        st.h = 0.05;
+    } else {
+        return fail(QStringLiteral("Specify one of --signature, --text, --date, or --check."));
+    }
+
+    st.x = std::clamp(cx - st.w * 0.5, 0.0, 1.0 - st.w);
+    st.y = std::clamp(cy - st.h * 0.5, 0.0, 1.0 - st.h);
+
+    QList<pdfops::PageSpec> outPages = info->pages;
+    outPages[pageNum - 1].stamps.append(st);
+
+    if (!pdfops::writePdf(outPages, output, &err))
+        return fail(err);
+
+    const qint64 bytes = QFileInfo(output).size();
+    if (cmd.isJson()) {
+        printJson({
+            {QStringLiteral("output"), QFileInfo(output).absoluteFilePath()},
+            {QStringLiteral("page"), pageNum},
+            {QStringLiteral("kind"), st.kind},
+            {QStringLiteral("bytes"), bytes},
+        });
+    } else {
+        printLine(stdout, QString("Stamped %1 on page %2 -> %3 (%4)")
+                              .arg(st.kind)
+                              .arg(pageNum)
+                              .arg(output, pdfops::formatBytesEn(bytes)));
+    }
+    return 0;
+}
+
 int cmdSkill(const QStringList &arguments) {
     CliCmd cmd(QStringLiteral("skill"), QStringLiteral("Print the agent skill, or install it with: sheaf skill install."));
     cmd.parser.addPositionalArgument(QStringLiteral("install"),
@@ -619,6 +747,8 @@ QString cliSummary() {
         "  split <pdf> -o <outdir>           Split into multiple PDFs (--every or --ranges)\n"
         "  compress <pdf> -o <out>           Compress via Ghostscript (--preset screen|ebook|printer)\n"
         "  render <pdf> -o <outdir>          Render pages to PNG images\n"
+        "  signatures                        List saved signatures\n"
+        "  sign <pdf> -o <out>               Stamp signature, text, date, or checkmark\n"
         "  skill [install]                   Print or install the agent skill");
 }
 
@@ -633,6 +763,8 @@ bool isCliCommand(const QString &word) {
         QStringLiteral("split"),
         QStringLiteral("compress"),
         QStringLiteral("render"),
+        QStringLiteral("signatures"),
+        QStringLiteral("sign"),
         QStringLiteral("skill"),
         QStringLiteral("help"),
     };
@@ -659,6 +791,10 @@ int runCli(const QStringList &arguments) {
         return cmdCompress(arguments);
     if (cmd == QLatin1String("render"))
         return cmdRender(arguments);
+    if (cmd == QLatin1String("signatures"))
+        return cmdSignatures(arguments);
+    if (cmd == QLatin1String("sign"))
+        return cmdSign(arguments);
     if (cmd == QLatin1String("skill"))
         return cmdSkill(arguments);
     return cmdHelp(arguments);
