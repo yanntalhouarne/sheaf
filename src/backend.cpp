@@ -1,0 +1,921 @@
+#include "backend.h"
+
+#include <QDir>
+#include <QEventLoopLocker>
+#include <QFileInfo>
+#include <QLocale>
+#include <QMetaObject>
+#include <QSet>
+#include <QStandardPaths>
+#include <QThread>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+
+#include "filepicker.h"
+#include "pageprovider.h"
+
+namespace {
+
+constexpr int MaxUndoSteps = 100;
+
+QString formatLocalizedBytes(qint64 bytes) {
+    const QLocale loc;
+    if (bytes < 1024)
+        return QString("%1 B").arg(loc.toString(bytes));
+    const double kb = bytes / 1024.0;
+    if (kb < 1024.0)
+        return QString("%1 KB").arg(loc.toString(kb, 'f', kb < 10.0 ? 1 : 0));
+    const double mb = kb / 1024.0;
+    if (mb < 1024.0)
+        return QString("%1 MB").arg(loc.toString(mb, 'f', mb < 10.0 ? 2 : 1));
+    return QString("%1 GB").arg(loc.toString(mb / 1024.0, 'f', 2));
+}
+
+QString ensurePdfExtension(const QString &path) {
+    if (path.isEmpty())
+        return path;
+    if (path.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive))
+        return path;
+    return path + QStringLiteral(".pdf");
+}
+
+} // namespace
+
+Backend::Backend(FilePicker *picker, PageProvider *provider, QObject *parent)
+    : QObject(parent),
+      m_picker(picker),
+      m_provider(provider),
+      m_ghostscriptAvailable(!QStandardPaths::findExecutable(QStringLiteral("gs")).isEmpty()) {
+    connect(&m_model, &PageModel::selectionChanged, this, &Backend::selectionChanged);
+    connect(&m_model, &PageModel::countChanged, this, &Backend::stateChanged);
+
+    if (m_picker) {
+        connect(m_picker, &FilePicker::inputsSelected, this, [this](const QList<QUrl> &urls, bool append) {
+            QVariantList list;
+            list.reserve(urls.size());
+            for (const QUrl &u : urls)
+                list.append(u);
+            openUrls(list, append);
+        });
+        connect(m_picker, &FilePicker::saveSelected, this, [this](const QUrl &url, const QString &tag) {
+            const QString path = ensurePdfExtension(url.toLocalFile());
+            if (path.isEmpty())
+                return;
+            m_lastFolder = QFileInfo(path).absolutePath();
+            if (tag == QLatin1String("save")) {
+                saveToPath(path, true, m_quitAfterSave);
+            } else if (tag == QLatin1String("extract")) {
+                extractToPath(path, m_pendingExtractPages);
+                m_pendingExtractPages.clear();
+            } else if (tag == QLatin1String("compress")) {
+                compressToPath(path, m_pendingCompressPreset);
+            }
+        });
+        connect(m_picker, &FilePicker::folderSelected, this, [this](const QUrl &url, const QString &tag) {
+            const QString dir = url.toLocalFile();
+            if (dir.isEmpty())
+                return;
+            m_lastFolder = dir;
+            if (tag == QLatin1String("split")) {
+                splitToDirectory(dir, m_pendingSplit.groups);
+                m_pendingSplit.groups.clear();
+            }
+        });
+        connect(m_picker, &FilePicker::failed, this, [this](const QString &msg) {
+            setStatusBuilder([msg] { return msg; }, true);
+        });
+    }
+}
+
+void Backend::setCurrentIndex(int index) {
+    const int clamped = m_model.count() == 0 ? -1 : std::clamp(index, 0, m_model.count() - 1);
+    if (clamped == m_currentIndex)
+        return;
+    m_currentIndex = clamped;
+    if (m_currentIndex >= 0)
+        m_anchorIndex = m_currentIndex;
+    emit currentIndexChanged();
+}
+
+bool Backend::dirty() const {
+    const auto &cur = m_model.pages();
+    if (cur.size() != m_savedPages.size())
+        return true;
+    for (int i = 0; i < cur.size(); ++i) {
+        if (!cur[i].sameContent(m_savedPages[i]))
+            return true;
+    }
+    return false;
+}
+
+int Backend::renderGeneration() const {
+    return m_provider ? m_provider->generation() : 0;
+}
+
+QString Backend::documentName() const {
+    if (!m_savedPath.isEmpty())
+        return QFileInfo(m_savedPath).fileName();
+    if (!m_primarySourcePath.isEmpty())
+        return QFileInfo(m_primarySourcePath).fileName();
+    return {};
+}
+
+qreal Backend::currentWidthPt() const {
+    return m_model.effectiveSizePt(m_currentIndex).width();
+}
+
+qreal Backend::currentHeightPt() const {
+    return m_model.effectiveSizePt(m_currentIndex).height();
+}
+
+int Backend::currentSourceId() const {
+    if (m_currentIndex < 0 || m_currentIndex >= m_model.count())
+        return 0;
+    return m_model.pages().at(m_currentIndex).sourceId;
+}
+
+int Backend::currentSourcePage() const {
+    if (m_currentIndex < 0 || m_currentIndex >= m_model.count())
+        return 0;
+    return m_model.pages().at(m_currentIndex).sourcePage;
+}
+
+int Backend::currentRotation() const {
+    if (m_currentIndex < 0 || m_currentIndex >= m_model.count())
+        return 0;
+    return pdfops::normalizeRotation(m_model.pages().at(m_currentIndex).extraRotation);
+}
+
+QString Backend::currentSourceName() const {
+    if (m_currentIndex < 0 || m_currentIndex >= m_model.count())
+        return {};
+    return m_model.pages().at(m_currentIndex).sourceName;
+}
+
+void Backend::openFilesDialog() {
+    if (m_busy || !m_picker)
+        return;
+    m_picker->openInputs(false, suggestedFolder());
+}
+
+void Backend::addFilesDialog() {
+    if (m_busy || !m_picker)
+        return;
+    m_picker->openInputs(true, suggestedFolder());
+}
+
+bool Backend::openUrls(const QVariantList &urls, bool append, int insertAt) {
+    QStringList paths;
+    paths.reserve(urls.size());
+    for (const QVariant &v : urls) {
+        if (v.typeId() == QMetaType::QUrl) {
+            const QUrl u = v.toUrl();
+            paths.append(u.isLocalFile() ? u.toLocalFile() : u.toString());
+        } else {
+            const QString s = v.toString();
+            const QUrl u(s);
+            paths.append(u.isLocalFile() ? u.toLocalFile() : s);
+        }
+    }
+    return openPaths(paths, append, insertAt);
+}
+
+bool Backend::openPaths(const QStringList &paths, bool append, int insertAt) {
+    if (m_busy || paths.isEmpty())
+        return false;
+
+    QList<pdfops::SourceInfo> loaded;
+    QString firstError;
+    for (const QString &raw : paths) {
+        const QString trimmed = raw.trimmed();
+        if (trimmed.isEmpty())
+            continue;
+        QString err;
+        auto info = pdfops::inspectFile(trimmed, &err);
+        if (!info) {
+            if (firstError.isEmpty())
+                firstError = err;
+            continue;
+        }
+        loaded.append(std::move(*info));
+    }
+
+    if (loaded.isEmpty()) {
+        if (!firstError.isEmpty())
+            setStatusBuilder([firstError] { return firstError; }, true);
+        return false;
+    }
+
+    const bool replacing = !append || m_model.count() == 0;
+    if (replacing) {
+        m_undoStack.clear();
+        m_redoStack.clear();
+        m_savedPath.clear();
+        m_sourceSizes.clear();
+        if (m_provider)
+            m_provider->resetSources();
+        m_primarySourcePath = loaded.first().path;
+    } else {
+        pushUndoSnapshot();
+    }
+
+    QList<pdfops::PageSpec> addedPages;
+    for (auto &src : loaded) {
+        const int srcId = m_provider ? m_provider->registerSource(src.path, src.isImage) : 1;
+        m_sourceSizes.insert(src.path, src.fileSize);
+        m_lastFolder = QFileInfo(src.path).absolutePath();
+        for (auto &page : src.pages) {
+            page.id = m_nextPageId++;
+            page.sourceId = srcId;
+            addedPages.append(page);
+        }
+    }
+
+    QList<pdfops::PageSpec> nextPages = replacing ? QList<pdfops::PageSpec>{} : m_model.pages();
+    const int pos = (replacing || insertAt < 0 || insertAt > nextPages.size()) ? nextPages.size() : insertAt;
+    for (int i = 0; i < addedPages.size(); ++i)
+        nextPages.insert(pos + i, addedPages.at(i));
+
+    // Opening a single PDF starts clean; opening multiple files or images at once
+    // starts unsaved so the user knows they've assembled a new merged document.
+    if (replacing) {
+        if (loaded.size() == 1 && !loaded.first().isImage)
+            m_savedPages = nextPages;
+        else
+            m_savedPages.clear();
+    }
+
+    const int nextCurrent = replacing ? 0 : pos;
+    applyPages(nextPages, nextCurrent, {});
+    emit renderGenerationChanged();
+
+    const int addedCount = addedPages.size();
+    const int fileCount = loaded.size();
+    const QString firstName = loaded.first().name;
+    if (!firstError.isEmpty()) {
+        setStatusBuilder([firstError] { return firstError; }, true);
+    } else if (replacing) {
+        if (fileCount == 1) {
+            setStatusBuilder([firstName, addedCount] {
+                return tr("Opened %1 (%Ln pages)", "", addedCount).arg(firstName);
+            });
+        } else {
+            setStatusBuilder([addedCount, fileCount] {
+                return tr("Loaded %Ln pages from %1 files", "", addedCount).arg(QLocale().toString(fileCount));
+            });
+        }
+    } else {
+        setStatusBuilder([addedCount] {
+            return tr("Added %Ln pages", "", addedCount);
+        });
+    }
+    return true;
+}
+
+void Backend::clearDocument() {
+    if (m_busy)
+        return;
+    m_undoStack.clear();
+    m_redoStack.clear();
+    m_savedPages.clear();
+    m_primarySourcePath.clear();
+    m_savedPath.clear();
+    m_sourceSizes.clear();
+    if (m_provider)
+        m_provider->resetSources();
+    applyPages({}, -1, {});
+    emit renderGenerationChanged();
+    clearStatus();
+}
+
+void Backend::rotateSelected(int deltaDegrees) {
+    if (m_busy)
+        return;
+    const QList<int> targets = m_model.targetIndices(m_currentIndex);
+    if (targets.isEmpty())
+        return;
+
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    for (int idx : targets)
+        next[idx].extraRotation = pdfops::normalizeRotation(next[idx].extraRotation + deltaDegrees);
+
+    QSet<int> keepSel;
+    for (int idx : m_model.selectedIndices())
+        keepSel.insert(next[idx].id);
+    applyPages(next, m_currentIndex, keepSel);
+
+    const int count = targets.size();
+    setStatusBuilder([count] { return tr("Rotated %Ln pages", "", count); });
+}
+
+void Backend::rotateAt(int index, int deltaDegrees) {
+    if (m_busy || index < 0 || index >= m_model.count())
+        return;
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    next[index].extraRotation = pdfops::normalizeRotation(next[index].extraRotation + deltaDegrees);
+    QSet<int> keepSel;
+    for (int idx : m_model.selectedIndices())
+        keepSel.insert(next[idx].id);
+    applyPages(next, index, keepSel);
+}
+
+void Backend::deleteSelected() {
+    if (m_busy)
+        return;
+    const QList<int> targets = m_model.targetIndices(m_currentIndex);
+    if (targets.isEmpty())
+        return;
+
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    for (int i = targets.size() - 1; i >= 0; --i)
+        next.removeAt(targets[i]);
+
+    const int nextCur = next.isEmpty() ? -1 : std::min(targets.first(), static_cast<int>(next.size()) - 1);
+    applyPages(next, nextCur, {});
+
+    const int count = targets.size();
+    setStatusBuilder([count] { return tr("Removed %Ln pages", "", count); });
+}
+
+void Backend::deleteAt(int index) {
+    if (m_busy || index < 0 || index >= m_model.count())
+        return;
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    const int removedId = next[index].id;
+    next.removeAt(index);
+
+    QSet<int> keepSel;
+    for (int idx : m_model.selectedIndices()) {
+        const int id = m_model.pages().at(idx).id;
+        if (id != removedId)
+            keepSel.insert(id);
+    }
+    const int nextCur = next.isEmpty() ? -1 : std::min(index, static_cast<int>(next.size()) - 1);
+    applyPages(next, nextCur, keepSel);
+    setStatusBuilder([] { return tr("Removed %Ln pages", "", 1); });
+}
+
+void Backend::duplicateSelected() {
+    if (m_busy)
+        return;
+    const QList<int> targets = m_model.targetIndices(m_currentIndex);
+    if (targets.isEmpty())
+        return;
+
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    QSet<int> newSel;
+    int firstNewIndex = -1;
+    // Insert from back to front so earlier indices stay valid.
+    for (int i = targets.size() - 1; i >= 0; --i) {
+        const int idx = targets[i];
+        pdfops::PageSpec copy = next.at(idx);
+        copy.id = m_nextPageId++;
+        next.insert(idx + 1, copy);
+        newSel.insert(copy.id);
+        firstNewIndex = idx + 1;
+    }
+
+    applyPages(next, firstNewIndex, m_model.selectedCount() > 0 ? newSel : QSet<int>{});
+    const int count = targets.size();
+    setStatusBuilder([count] { return tr("Duplicated %Ln pages", "", count); });
+}
+
+void Backend::movePage(int fromIndex, int toIndex) {
+    if (m_busy || fromIndex < 0 || fromIndex >= m_model.count() || toIndex < 0 || toIndex >= m_model.count()
+        || fromIndex == toIndex) {
+        return;
+    }
+
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    const pdfops::PageSpec moved = next.takeAt(fromIndex);
+    next.insert(toIndex, moved);
+
+    QSet<int> keepSel;
+    for (int idx : m_model.selectedIndices())
+        keepSel.insert(m_model.pages().at(idx).id);
+    applyPages(next, toIndex, keepSel);
+}
+
+void Backend::moveSelectedBy(int delta) {
+    if (m_busy || delta == 0 || m_model.count() < 2)
+        return;
+    const QList<int> targets = m_model.targetIndices(m_currentIndex);
+    if (targets.isEmpty())
+        return;
+
+    if (delta < 0 && targets.first() == 0)
+        return;
+    if (delta > 0 && targets.last() == m_model.count() - 1)
+        return;
+
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    QSet<int> keepSel;
+    for (int idx : m_model.selectedIndices())
+        keepSel.insert(next[idx].id);
+
+    if (delta < 0) {
+        for (int idx : targets)
+            next.swapItemsAt(idx, idx - 1);
+    } else {
+        for (int i = targets.size() - 1; i >= 0; --i)
+            next.swapItemsAt(targets[i], targets[i] + 1);
+    }
+
+    const int nextCur = std::clamp(m_currentIndex + (delta < 0 ? -1 : 1), 0, static_cast<int>(next.size()) - 1);
+    applyPages(next, nextCur, keepSel);
+}
+
+void Backend::reverseOrder() {
+    if (m_busy || m_model.count() < 2)
+        return;
+    pushUndoSnapshot();
+    QList<pdfops::PageSpec> next = m_model.pages();
+    std::reverse(next.begin(), next.end());
+    QSet<int> keepSel;
+    for (int idx : m_model.selectedIndices())
+        keepSel.insert(m_model.pages().at(idx).id);
+    const int nextCur = m_currentIndex >= 0 ? static_cast<int>(next.size()) - 1 - m_currentIndex : 0;
+    applyPages(next, nextCur, keepSel);
+    setStatusBuilder([] { return tr("Reversed page order"); });
+}
+
+void Backend::toggleSelect(int index) {
+    if (index < 0 || index >= m_model.count())
+        return;
+    setCurrentIndex(index);
+    m_model.toggleSelectedIndex(index);
+}
+
+void Backend::selectRangeTo(int index) {
+    if (index < 0 || index >= m_model.count())
+        return;
+    const int anchor = (m_anchorIndex >= 0 && m_anchorIndex < m_model.count()) ? m_anchorIndex : index;
+    m_model.selectRange(anchor, index);
+    m_currentIndex = index;
+    emit currentIndexChanged();
+}
+
+void Backend::selectAll() {
+    m_model.selectAll();
+}
+
+void Backend::clearSelection() {
+    m_model.clearSelection();
+}
+
+void Backend::undo() {
+    if (m_busy || m_undoStack.isEmpty())
+        return;
+    m_redoStack.append(captureSnapshot());
+    const Snapshot prev = m_undoStack.takeLast();
+    applyPages(prev.pages, prev.currentIndex, prev.selectedIds);
+    setStatusBuilder([] { return tr("Undid last change"); });
+}
+
+void Backend::redo() {
+    if (m_busy || m_redoStack.isEmpty())
+        return;
+    m_undoStack.append(captureSnapshot());
+    const Snapshot next = m_redoStack.takeLast();
+    applyPages(next.pages, next.currentIndex, next.selectedIds);
+    setStatusBuilder([] { return tr("Redid change"); });
+}
+
+void Backend::requestSave(bool quitAfter) {
+    if (m_busy || empty())
+        return;
+    // Never silently overwrite an original opened file: only direct-save once
+    // the user has already picked a destination path in this session.
+    if (!m_savedPath.isEmpty()) {
+        saveToPath(m_savedPath, true, quitAfter);
+        return;
+    }
+    requestSaveAs(quitAfter);
+}
+
+void Backend::requestSaveAs(bool quitAfter) {
+    if (m_busy || empty() || !m_picker)
+        return;
+    m_quitAfterSave = quitAfter;
+    m_picker->savePdf(suggestedSaveUrl(QStringLiteral("edited")), tr("Save PDF"), tr("Save"), QStringLiteral("save"));
+}
+
+void Backend::requestExtractSelected() {
+    if (m_busy || empty() || !m_picker)
+        return;
+    const QList<int> targets = m_model.targetIndices(m_currentIndex);
+    if (targets.isEmpty())
+        return;
+    m_pendingExtractPages.clear();
+    for (int idx : targets)
+        m_pendingExtractPages.append(m_model.pages().at(idx));
+    m_picker->savePdf(suggestedSaveUrl(QStringLiteral("extract")), tr("Extract Pages"), tr("Extract"),
+                      QStringLiteral("extract"));
+}
+
+void Backend::requestCompress(const QString &preset) {
+    if (m_busy || empty() || !m_picker)
+        return;
+    if (!m_ghostscriptAvailable) {
+        setStatusBuilder([] { return tr("Ghostscript (gs) is required to compress PDFs."); }, true);
+        return;
+    }
+    if (!pdfops::isValidPreset(preset)) {
+        setStatusBuilder([] { return tr("Choose a valid compression preset."); }, true);
+        return;
+    }
+    m_pendingCompressPreset = preset;
+    m_picker->savePdf(suggestedSaveUrl(QStringLiteral("compressed")), tr("Save Compressed PDF"), tr("Compress"),
+                      QStringLiteral("compress"));
+}
+
+std::optional<QList<QList<int>>> Backend::buildSplitGroups(const QString &mode, int everyN,
+                                                           const QString &rangesSpec, QString *error) const {
+    const int n = m_model.count();
+    if (n == 0) {
+        if (error)
+            *error = tr("Open a PDF before splitting.");
+        return std::nullopt;
+    }
+
+    QList<QList<int>> groups;
+    if (mode == QLatin1String("each_page")) {
+        for (int i = 0; i < n; ++i)
+            groups.append(QList<int>{i});
+        return groups;
+    }
+
+    if (mode == QLatin1String("after_current")) {
+        if (n < 2) {
+            if (error)
+                *error = tr("Need at least 2 pages to split in half.");
+            return std::nullopt;
+        }
+        const int cut = (m_currentIndex >= 0 && m_currentIndex < n - 1) ? (m_currentIndex + 1) : (n / 2);
+        QList<int> left, right;
+        for (int i = 0; i < cut; ++i)
+            left.append(i);
+        for (int i = cut; i < n; ++i)
+            right.append(i);
+        groups.append(left);
+        groups.append(right);
+        return groups;
+    }
+
+    if (mode == QLatin1String("every_n")) {
+        if (everyN < 1) {
+            if (error)
+                *error = tr("Pages per file must be at least 1.");
+            return std::nullopt;
+        }
+        for (int start = 0; start < n; start += everyN) {
+            QList<int> chunk;
+            for (int i = start; i < std::min(n, start + everyN); ++i)
+                chunk.append(i);
+            groups.append(chunk);
+        }
+        return groups;
+    }
+
+    if (mode == QLatin1String("ranges")) {
+        QString parseErr;
+        auto parsed = pdfops::parseSplitRanges(rangesSpec, n, &parseErr);
+        if (!parsed) {
+            if (error)
+                *error = parseErr;
+            return std::nullopt;
+        }
+        return parsed;
+    }
+
+    if (error)
+        *error = tr("Unknown split mode.");
+    return std::nullopt;
+}
+
+QString Backend::validateSplit(const QString &mode, int everyN, const QString &rangesSpec) const {
+    QString err;
+    buildSplitGroups(mode, everyN, rangesSpec, &err);
+    return err;
+}
+
+bool Backend::requestSplit(const QString &mode, int everyN, const QString &rangesSpec) {
+    if (m_busy || empty())
+        return false;
+    QString err;
+    auto groups = buildSplitGroups(mode, everyN, rangesSpec, &err);
+    if (!groups) {
+        setStatusBuilder([err] { return err; }, true);
+        return false;
+    }
+    if (!m_picker)
+        return false;
+    m_pendingSplit.groups = *groups;
+    m_picker->chooseFolder(tr("Choose Folder for Split PDFs"), suggestedFolder(), QStringLiteral("split"));
+    return true;
+}
+
+void Backend::saveToPath(const QString &path, bool updateWorkspaceTarget, bool quitAfter) {
+    if (m_busy || empty() || path.isEmpty())
+        return;
+
+    const QList<pdfops::PageSpec> pagesCopy = m_model.pages();
+    const QString fileName = QFileInfo(path).fileName();
+    setBusyBuilder(true, [fileName] { return tr("Saving %1…").arg(fileName); });
+
+    // Hold a QEventLoopLocker so closing the window mid-save still lets the
+    // atomic write finish cleanly before the process exits.
+    auto locker = std::make_shared<QEventLoopLocker>();
+    QThread *worker = QThread::create([this, pagesCopy, path, updateWorkspaceTarget, quitAfter, locker]() {
+        QString err;
+        const bool ok = pdfops::writePdf(pagesCopy, path, &err);
+        const qint64 bytes = ok ? QFileInfo(path).size() : 0;
+        QMetaObject::invokeMethod(
+            this,
+            [this, ok, err, path, bytes, updateWorkspaceTarget, quitAfter, locker]() {
+                Q_UNUSED(locker);
+                setBusyBuilder(false);
+                m_quitAfterSave = false;
+                if (!ok) {
+                    setStatusBuilder([err] { return err; }, true);
+                    return;
+                }
+                if (updateWorkspaceTarget)
+                    adoptSavedFile(path);
+
+                const QString savedName = QFileInfo(path).fileName();
+                setStatusBuilder([savedName, bytes] {
+                    return tr("Saved %1 (%2)").arg(savedName, formatLocalizedBytes(bytes));
+                });
+                if (quitAfter)
+                    emit readyToQuit();
+            },
+            Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void Backend::extractToPath(const QString &path, const QList<pdfops::PageSpec> &subset) {
+    if (m_busy || subset.isEmpty() || path.isEmpty())
+        return;
+
+    const QString fileName = QFileInfo(path).fileName();
+    setBusyBuilder(true, [fileName] { return tr("Extracting to %1…").arg(fileName); });
+
+    auto locker = std::make_shared<QEventLoopLocker>();
+    QThread *worker = QThread::create([this, subset, path, locker]() {
+        QString err;
+        const bool ok = pdfops::writePdf(subset, path, &err);
+        const qint64 bytes = ok ? QFileInfo(path).size() : 0;
+        const int count = subset.size();
+        QMetaObject::invokeMethod(
+            this,
+            [this, ok, err, path, bytes, count, locker]() {
+                Q_UNUSED(locker);
+                setBusyBuilder(false);
+                if (!ok) {
+                    setStatusBuilder([err] { return err; }, true);
+                    return;
+                }
+                const QString name = QFileInfo(path).fileName();
+                setStatusBuilder([count, name, bytes] {
+                    return tr("Extracted %Ln pages to %1 (%2)", "", count).arg(name, formatLocalizedBytes(bytes));
+                });
+            },
+            Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void Backend::compressToPath(const QString &path, const QString &preset) {
+    if (m_busy || empty() || path.isEmpty())
+        return;
+
+    const QList<pdfops::PageSpec> pagesCopy = m_model.pages();
+    const QString fileName = QFileInfo(path).fileName();
+    setBusyBuilder(true, [fileName] { return tr("Compressing %1…").arg(fileName); });
+
+    auto locker = std::make_shared<QEventLoopLocker>();
+    QThread *worker = QThread::create([this, pagesCopy, path, preset, locker]() {
+        QString err;
+        auto res = pdfops::writeAndCompressPdf(pagesCopy, path, preset, &err);
+        QMetaObject::invokeMethod(
+            this,
+            [this, res, err, path, locker]() {
+                Q_UNUSED(locker);
+                setBusyBuilder(false);
+                if (!res) {
+                    setStatusBuilder([err] { return err; }, true);
+                    return;
+                }
+                const QString name = QFileInfo(path).fileName();
+                const qint64 before = res->beforeBytes;
+                const qint64 after = res->afterBytes;
+                const int pct = before > 0 ? static_cast<int>(std::llround(100.0 * (before - after) / before)) : 0;
+                if (pct > 0) {
+                    setStatusBuilder([name, before, after, pct] {
+                        return tr("Compressed %1: %2 → %3 (−%4%)")
+                            .arg(name, formatLocalizedBytes(before), formatLocalizedBytes(after),
+                                 QLocale().toString(pct));
+                    });
+                } else {
+                    setStatusBuilder([name, after] {
+                        return tr("Saved compressed %1 (%2)").arg(name, formatLocalizedBytes(after));
+                    });
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void Backend::splitToDirectory(const QString &directory, const QList<QList<int>> &groups) {
+    if (m_busy || empty() || directory.isEmpty() || groups.isEmpty())
+        return;
+
+    const QList<pdfops::PageSpec> allPages = m_model.pages();
+    const QString stem = baseDocumentStem();
+    setBusyBuilder(true, [] { return tr("Splitting PDF…"); });
+
+    auto locker = std::make_shared<QEventLoopLocker>();
+    QThread *worker = QThread::create([this, allPages, directory, stem, groups, locker]() {
+        QString err;
+        int written = 0;
+        const int pad = std::max(2, static_cast<int>(QString::number(groups.size()).size()));
+        for (int g = 0; g < groups.size(); ++g) {
+            QList<pdfops::PageSpec> part;
+            for (int idx : groups[g]) {
+                if (idx >= 0 && idx < allPages.size())
+                    part.append(allPages.at(idx));
+            }
+            if (part.isEmpty())
+                continue;
+            const QString outPath = QDir(directory).filePath(
+                QString("%1-%2.pdf").arg(stem).arg(g + 1, pad, 10, QLatin1Char('0')));
+            if (!pdfops::writePdf(part, outPath, &err))
+                break;
+            ++written;
+        }
+        const bool ok = err.isEmpty() && written > 0;
+        QMetaObject::invokeMethod(
+            this,
+            [this, ok, err, written, directory, locker]() {
+                Q_UNUSED(locker);
+                setBusyBuilder(false);
+                if (!ok) {
+                    setStatusBuilder([err] { return err; }, true);
+                    return;
+                }
+                const QString folderName = QFileInfo(directory).fileName();
+                setStatusBuilder([written, folderName] {
+                    return tr("Split into %Ln files in %1", "", written).arg(folderName);
+                });
+            },
+            Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void Backend::clearStatus() {
+    m_statusBuilder = {};
+    if (m_statusText.isEmpty() && !m_statusIsError)
+        return;
+    m_statusText.clear();
+    m_statusIsError = false;
+    emit statusChanged();
+}
+
+void Backend::retranslate() {
+    if (m_statusBuilder) {
+        m_statusText = m_statusBuilder();
+        emit statusChanged();
+    }
+    if (m_busy && m_busyBuilder) {
+        m_busyText = m_busyBuilder();
+        emit busyChanged();
+    }
+}
+
+Backend::Snapshot Backend::captureSnapshot() const {
+    QSet<int> selIds;
+    for (int idx : m_model.selectedIndices())
+        selIds.insert(m_model.pages().at(idx).id);
+    return {m_model.pages(), m_currentIndex, selIds};
+}
+
+void Backend::pushUndoSnapshot() {
+    m_undoStack.append(captureSnapshot());
+    while (m_undoStack.size() > MaxUndoSteps)
+        m_undoStack.removeFirst();
+    m_redoStack.clear();
+}
+
+void Backend::applyPages(const QList<pdfops::PageSpec> &nextPages, int nextCurrent, const QSet<int> &nextSelected) {
+    m_model.replaceAll(nextPages, nextSelected);
+    m_currentIndex = nextPages.isEmpty() ? -1 : std::clamp(nextCurrent, 0, static_cast<int>(nextPages.size()) - 1);
+    if (m_currentIndex >= 0)
+        m_anchorIndex = m_currentIndex;
+    recomputeSourceMetrics();
+    emit stateChanged();
+    emit currentIndexChanged();
+}
+
+void Backend::recomputeSourceMetrics() {
+    QSet<QString> uniqueSources;
+    qint64 total = 0;
+    for (const auto &p : m_model.pages()) {
+        if (!uniqueSources.contains(p.sourcePath)) {
+            uniqueSources.insert(p.sourcePath);
+            total += m_sourceSizes.value(p.sourcePath, QFileInfo(p.sourcePath).size());
+        }
+    }
+    m_sourceFileCount = uniqueSources.size();
+    m_estimatedBytes = total;
+}
+
+QString Backend::suggestedFolder() const {
+    if (!m_lastFolder.isEmpty() && QDir(m_lastFolder).exists())
+        return m_lastFolder;
+    if (!m_savedPath.isEmpty())
+        return QFileInfo(m_savedPath).absolutePath();
+    if (!m_primarySourcePath.isEmpty())
+        return QFileInfo(m_primarySourcePath).absolutePath();
+    const QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    return QDir(docs).exists() ? docs : QDir::homePath();
+}
+
+QString Backend::baseDocumentStem() const {
+    const QString ref = !m_savedPath.isEmpty() ? m_savedPath : m_primarySourcePath;
+    const QString stem = QFileInfo(ref).completeBaseName();
+    return stem.isEmpty() ? QStringLiteral("document") : stem;
+}
+
+QUrl Backend::suggestedSaveUrl(const QString &suffixTag) const {
+    const QString stem = baseDocumentStem();
+    const QString name = suffixTag.isEmpty() ? (stem + QStringLiteral(".pdf"))
+                                             : QString("%1-%2.pdf").arg(stem, suffixTag);
+    return QUrl::fromLocalFile(QDir(suggestedFolder()).filePath(name));
+}
+
+void Backend::setStatusBuilder(std::function<QString()> builder, bool isError) {
+    m_statusBuilder = std::move(builder);
+    m_statusText = m_statusBuilder ? m_statusBuilder() : QString();
+    m_statusIsError = isError;
+    emit statusChanged();
+}
+
+void Backend::setBusyBuilder(bool busy, std::function<QString()> builder) {
+    m_busy = busy;
+    m_busyBuilder = busy ? std::move(builder) : std::function<QString()>{};
+    m_busyText = (busy && m_busyBuilder) ? m_busyBuilder() : QString();
+    emit busyChanged();
+}
+
+void Backend::adoptSavedFile(const QString &path) {
+    const QFileInfo fi(path);
+    const QString canonical = fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
+    m_savedPath = canonical;
+    m_primarySourcePath = canonical;
+    m_lastFolder = fi.absolutePath();
+
+    // Reload clean specs pointing at the saved file so subsequent renders and
+    // edits read the committed PDF rather than stale pre-save references.
+    auto info = pdfops::inspectFile(canonical);
+    if (!info) {
+        m_savedPages = m_model.pages();
+        emit stateChanged();
+        return;
+    }
+
+    if (m_provider)
+        m_provider->resetSources();
+    const int srcId = m_provider ? m_provider->registerSource(info->path, false) : 1;
+    m_sourceSizes.clear();
+    m_sourceSizes.insert(info->path, info->fileSize);
+
+    QList<pdfops::PageSpec> reloaded;
+    reloaded.reserve(info->pages.size());
+    for (auto &page : info->pages) {
+        page.id = m_nextPageId++;
+        page.sourceId = srcId;
+        reloaded.append(page);
+    }
+    m_undoStack.clear();
+    m_redoStack.clear();
+    m_savedPages = reloaded;
+    applyPages(reloaded, std::clamp(m_currentIndex, 0, static_cast<int>(reloaded.size()) - 1), {});
+    emit renderGenerationChanged();
+}

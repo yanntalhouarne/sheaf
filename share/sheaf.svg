@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#16161A"/>
+  <!-- Back sheet -->
+  <rect x="13" y="18" width="28" height="34" rx="3" fill="#32333D" transform="rotate(-8 27 35)"/>
+  <!-- Middle sheet -->
+  <rect x="18" y="15" width="28" height="34" rx="3" fill="#525464" transform="rotate(-3 32 32)"/>
+  <!-- Front sheet -->
+  <rect x="22" y="13" width="29" height="37" rx="3" fill="#F4F4F6"/>
+  <!-- Binding accent ribbon -->
+  <rect x="22" y="24" width="29" height="6" fill="#FFD60A"/>
+  <!-- Crisp page lines -->
+  <rect x="27" y="18" width="16" height="2.4" rx="1.2" fill="#2A2B33" opacity="0.7"/>
+  <rect x="27" y="34" width="19" height="2.2" rx="1.1" fill="#2A2B33" opacity="0.45"/>
+  <rect x="27" y="39" width="14" height="2.2" rx="1.1" fill="#2A2B33" opacity="0.45"/>
+  <rect x="27" y="44" width="17" height="2.2" rx="1.1" fill="#2A2B33" opacity="0.35"/>
+</svg>

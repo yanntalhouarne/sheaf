@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Sheaf
+Name[da]=Sheaf
+Name[fr]=Sheaf
+Name[ar]=Sheaf
+GenericName=PDF Page Workbench
+GenericName[da]=PDF-sideværktøj
+GenericName[fr]=Atelier de pages PDF
+GenericName[ar]=ورشة صفحات PDF
+Comment=Merge, reorder, rotate, split, extract, and compress PDFs locally
+Comment[da]=Flet, omarranger, roter, opdel, udtræk og komprimer PDF-filer lokalt
+Comment[fr]=Fusionner, réorganiser, pivoter, diviser, extraire et compresser des PDF localement
+Comment[ar]=دمج وإعادة ترتيب وتدوير وتقسيم واستخراج وضغط ملفات PDF محليًا
+Exec=sheaf %F
+Icon=sheaf
+Terminal=false
+Categories=Office;Utility;
+MimeType=application/pdf;
+Keywords=pdf;merge;split;rotate;compress;extract;pages;reorder;
+StartupNotify=true
+StartupWMClass=sheaf

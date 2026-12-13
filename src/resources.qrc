@@ -1,0 +1,18 @@
+<RCC>
+  <qresource prefix="/">
+    <file>Main.qml</file>
+    <file>ToolbarButton.qml</file>
+    <file>PageTile.qml</file>
+    <file>PreviewOverlay.qml</file>
+    <file>CompressDialog.qml</file>
+    <file>SplitDialog.qml</file>
+    <file>ConfirmDialog.qml</file>
+    <file>HelpPopup.qml</file>
+    <file>skill.md</file>
+    <file alias="sheaf.svg">../share/sheaf.svg</file>
+    <file>i18n/en.json</file>
+    <file>i18n/da.json</file>
+    <file>i18n/ar.json</file>
+    <file>i18n/fr.json</file>
+  </qresource>
+</RCC>
