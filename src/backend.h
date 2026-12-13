@@ -1,11 +1,13 @@
 #pragma once
 
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QSet>
 #include <QString>
 #include <QUrl>
 #include <QVariantList>
+#include <QVariantMap>
 
 #include <functional>
 
@@ -21,6 +23,7 @@ class Backend : public QObject {
     Q_PROPERTY(int pageCount READ pageCount NOTIFY stateChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     Q_PROPERTY(int currentIndex READ currentIndex WRITE setCurrentIndex NOTIFY currentIndexChanged)
+    Q_PROPERTY(bool readMode READ readMode WRITE setReadMode NOTIFY readModeChanged)
     Q_PROPERTY(bool empty READ empty NOTIFY stateChanged)
     Q_PROPERTY(bool dirty READ dirty NOTIFY stateChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY stateChanged)
@@ -42,6 +45,15 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool statusIsError READ statusIsError NOTIFY statusChanged)
 
+    // Reader features: outline (table of contents) and async full-text search.
+    Q_PROPERTY(QVariantList outline READ outline NOTIFY outlineChanged)
+    Q_PROPERTY(bool hasOutline READ hasOutline NOTIFY outlineChanged)
+    Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchChanged)
+    Q_PROPERTY(bool searching READ searching NOTIFY searchChanged)
+    Q_PROPERTY(int searchMatchCount READ searchMatchCount NOTIFY searchChanged)
+    Q_PROPERTY(int currentMatchIndex READ currentMatchIndex NOTIFY searchChanged)
+    Q_PROPERTY(QVariantMap matchRectsByPage READ matchRectsByPage NOTIFY searchChanged)
+
 public:
     explicit Backend(FilePicker *picker = nullptr, PageProvider *provider = nullptr, QObject *parent = nullptr);
 
@@ -50,6 +62,9 @@ public:
     int selectedCount() const { return m_model.selectedCount(); }
     int currentIndex() const { return m_currentIndex; }
     void setCurrentIndex(int index);
+
+    bool readMode() const { return m_readMode; }
+    void setReadMode(bool enabled);
 
     bool empty() const { return m_model.count() == 0; }
     bool dirty() const;
@@ -74,12 +89,30 @@ public:
     QString statusText() const { return m_statusText; }
     bool statusIsError() const { return m_statusIsError; }
 
+    QVariantList outline() const { return m_outlineItems; }
+    bool hasOutline() const { return !m_outlineItems.isEmpty(); }
+    QString searchQuery() const { return m_searchQuery; }
+    bool searching() const { return m_searching; }
+    int searchMatchCount() const { return m_searchHits.size(); }
+    int currentMatchIndex() const { return m_currentMatchIndex; }
+    QVariantMap matchRectsByPage() const { return m_matchRectsByPage; }
+
     // File operations
     Q_INVOKABLE void openFilesDialog();
     Q_INVOKABLE void addFilesDialog();
     Q_INVOKABLE bool openPaths(const QStringList &paths, bool append = false, int insertAt = -1);
     Q_INVOKABLE bool openUrls(const QVariantList &urls, bool append = false, int insertAt = -1);
     Q_INVOKABLE void clearDocument();
+
+    // Reader navigation, search, and text copy
+    Q_INVOKABLE void jumpToPage(int index);
+    Q_INVOKABLE void startSearch(const QString &query);
+    Q_INVOKABLE void clearSearch();
+    Q_INVOKABLE void nextMatch();
+    Q_INVOKABLE void previousMatch();
+    Q_INVOKABLE QString extractRegionText(int pageIndex, qreal nx, qreal ny, qreal nw, qreal nh) const;
+    Q_INVOKABLE bool copyTextRegion(int pageIndex, qreal nx, qreal ny, qreal nw, qreal nh);
+    Q_INVOKABLE bool copyCurrentPageText();
 
     // Page editing (all undoable)
     Q_INVOKABLE void rotateSelected(int deltaDegrees);
@@ -125,6 +158,10 @@ signals:
     void stateChanged();
     void selectionChanged();
     void currentIndexChanged();
+    void readModeChanged();
+    void pageJumpRequested(int index);
+    void outlineChanged();
+    void searchChanged();
     void busyChanged();
     void renderGenerationChanged();
     void statusChanged();
@@ -145,6 +182,9 @@ private:
     void pushUndoSnapshot();
     void applyPages(const QList<pdfops::PageSpec> &nextPages, int nextCurrent, const QSet<int> &nextSelected);
     void recomputeSourceMetrics();
+    void rebuildOutlineModel();
+    void rebuildMatchRectMap();
+    void focusActiveMatch();
     QString suggestedFolder() const;
     QUrl suggestedSaveUrl(const QString &suffixTag) const;
     QString baseDocumentStem() const;
@@ -164,14 +204,25 @@ private:
     int m_nextPageId = 1;
     int m_currentIndex = -1;
     int m_anchorIndex = 0;
+    bool m_readMode = false;
 
     QString m_primarySourcePath;
     QString m_savedPath;
     QString m_lastFolder;
     QHash<QString, qint64> m_sourceSizes;
+    QHash<QString, QList<pdfops::OutlineEntry>> m_sourceOutlines;
+    QVariantList m_outlineItems;
     qint64 m_estimatedBytes = 0;
     int m_sourceFileCount = 0;
     bool m_ghostscriptAvailable = false;
+
+    // Async search state.
+    QString m_searchQuery;
+    bool m_searching = false;
+    int m_searchGeneration = 0;
+    QList<pdfops::SearchHit> m_searchHits;
+    int m_currentMatchIndex = -1;
+    QVariantMap m_matchRectsByPage;
 
     bool m_busy = false;
     QString m_busyText;
@@ -181,7 +232,6 @@ private:
     bool m_statusIsError = false;
     std::function<QString()> m_statusBuilder;
 
-    // Context carried across an asynchronous portal dialog.
     bool m_quitAfterSave = false;
     QList<pdfops::PageSpec> m_pendingExtractPages;
     QString m_pendingCompressPreset;

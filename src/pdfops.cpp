@@ -141,11 +141,46 @@ bool copyFileAtomically(const QString &srcPath, const QString &dstPath, QString 
     return true;
 }
 
+void flattenOutline(const QVector<Poppler::OutlineItem> &items, const QString &sourcePath,
+                    int pageCount, int depth, QList<OutlineEntry> &out) {
+    for (const Poppler::OutlineItem &item : items) {
+        if (item.isNull())
+            continue;
+        const QString title = item.name().trimmed();
+        if (!title.isEmpty()) {
+            const auto dest = item.destination();
+            const int pNum = dest ? dest->pageNumber() : 0;
+            if (pNum >= 1 && pNum <= pageCount)
+                out.append({title, sourcePath, pNum - 1, depth});
+        }
+        if (item.hasChildren() && depth < 6)
+            flattenOutline(item.children(), sourcePath, pageCount, depth + 1, out);
+    }
+}
+
 } // namespace
 
 int normalizeRotation(int degrees) {
     const int modded = ((degrees % 360) + 360) % 360;
     return ((modded + 45) / 90 * 90) % 360;
+}
+
+QRectF rotateNormalizedRect(const QRectF &r, int clockwiseDegrees) {
+    const QRectF n = r.normalized();
+    switch (normalizeRotation(clockwiseDegrees)) {
+    case 90:
+        return QRectF(1.0 - n.bottom(), n.left(), n.height(), n.width());
+    case 180:
+        return QRectF(1.0 - n.right(), 1.0 - n.bottom(), n.width(), n.height());
+    case 270:
+        return QRectF(n.top(), 1.0 - n.right(), n.height(), n.width());
+    default:
+        return n;
+    }
+}
+
+QRectF unrotateNormalizedRect(const QRectF &r, int clockwiseDegrees) {
+    return rotateNormalizedRect(r, -clockwiseDegrees);
 }
 
 bool isPdfPath(const QString &path) {
@@ -246,7 +281,68 @@ std::optional<SourceInfo> inspectFile(const QString &path, QString *error) {
         spec.heightPt = pts.height() > 0 ? pts.height() : TargetBoxLongPt;
         info.pages.append(spec);
     }
+    flattenOutline(doc->outline(), canonical, count, 0, info.outline);
     return info;
+}
+
+QList<SearchHit> searchPages(const QList<PageSpec> &pages, const QString &query) {
+    const QString needle = query.trimmed();
+    if (needle.isEmpty() || pages.isEmpty())
+        return {};
+
+    QList<SearchHit> hits;
+    std::map<QString, std::unique_ptr<Poppler::Document>> docs;
+    for (int i = 0; i < pages.size(); ++i) {
+        const PageSpec &spec = pages.at(i);
+        if (spec.isImage)
+            continue;
+        auto it = docs.find(spec.sourcePath);
+        if (it == docs.end()) {
+            it = docs.emplace(spec.sourcePath, Poppler::Document::load(spec.sourcePath)).first;
+        }
+        Poppler::Document *doc = it->second.get();
+        if (!doc || spec.sourcePage < 0 || spec.sourcePage >= doc->numPages())
+            continue;
+        std::unique_ptr<Poppler::Page> page = doc->page(spec.sourcePage);
+        if (!page)
+            continue;
+        const QSizeF sizePt = page->pageSizeF();
+        if (sizePt.width() <= 0.0 || sizePt.height() <= 0.0)
+            continue;
+
+        const QList<QRectF> boxes = page->search(needle, Poppler::Page::IgnoreCase);
+        for (const QRectF &box : boxes) {
+            const QRectF norm(
+                std::clamp(box.x() / sizePt.width(), 0.0, 1.0),
+                std::clamp(box.y() / sizePt.height(), 0.0, 1.0),
+                std::clamp(box.width() / sizePt.width(), 0.0, 1.0),
+                std::clamp(box.height() / sizePt.height(), 0.0, 1.0));
+            hits.append({i, rotateNormalizedRect(norm, spec.extraRotation)});
+        }
+    }
+    return hits;
+}
+
+QString extractPageText(const PageSpec &spec, const QRectF &displayNormRect) {
+    if (spec.isImage)
+        return {};
+    std::unique_ptr<Poppler::Document> doc = Poppler::Document::load(spec.sourcePath);
+    if (!doc || spec.sourcePage < 0 || spec.sourcePage >= doc->numPages())
+        return {};
+    std::unique_ptr<Poppler::Page> page = doc->page(spec.sourcePage);
+    if (!page)
+        return {};
+    if (displayNormRect.isNull() || displayNormRect.width() <= 0.0 || displayNormRect.height() <= 0.0)
+        return page->text(QRectF()).trimmed();
+
+    const QSizeF sizePt = page->pageSizeF();
+    const QRectF pdfNorm = unrotateNormalizedRect(displayNormRect, spec.extraRotation);
+    const QRectF rectPt(
+        std::clamp(pdfNorm.x(), 0.0, 1.0) * sizePt.width(),
+        std::clamp(pdfNorm.y(), 0.0, 1.0) * sizePt.height(),
+        std::clamp(pdfNorm.width(), 0.0, 1.0) * sizePt.width(),
+        std::clamp(pdfNorm.height(), 0.0, 1.0) * sizePt.height());
+    return page->text(rectPt).trimmed();
 }
 
 std::optional<QList<PageSelection>> parsePageRanges(const QString &spec, int pageCount, QString *error) {
@@ -340,8 +436,6 @@ std::optional<QList<QList<int>>> parseSplitRanges(const QString &spec, int pageC
             *error = QStringLiteral("Enter one or more page ranges (for example 1-3, 4-6).");
         return std::nullopt;
     }
-    // Semicolons split multi-part groups (e.g. "1,3-4; 2,5"); commas alone split
-    // simple ranges (e.g. "1-3, 4-6, 7").
     const QChar sep = trimmed.contains(QLatin1Char(';')) ? QLatin1Char(';') : QLatin1Char(',');
     const QStringList tokens = trimmed.split(sep, Qt::SkipEmptyParts);
     QList<QList<int>> groups;

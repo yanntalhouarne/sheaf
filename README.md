@@ -1,42 +1,43 @@
 # Sheaf
 
-![Sheaf](docs/screenshot.png)
+![Sheaf — Read Mode](docs/screenshot-read.png)
+![Sheaf — Pages Mode](docs/screenshot.png)
 
-**Sheaf** is a native PDF page workbench for [Omarchy](https://omarchy.org): merge PDFs and images, reorder pages by keyboard or drag-and-drop, rotate, duplicate, delete, extract, split, and compress locally — without uploading private files or modifying originals.
+**Sheaf** is a native PDF viewer and page workbench for [Omarchy](https://omarchy.org): read, search, copy text, navigate outlines, merge PDFs and images, reorder pages by keyboard or drag-and-drop, rotate, duplicate, delete, extract, split, and compress locally — without uploading private files or modifying originals.
 
 Built in C++20 and Qt Quick on `poppler-qt6`, `libqpdf`, and Ghostscript (`gs`), following the active Omarchy theme, Hyprland corner rounding, and system language live.
 
 ## Features
 
-- **Visual page grid:** Asynchronous off-thread thumbnail rendering with responsive zoom (`+`/`-`/`0`), multi-selection, and instant zero-flicker rotation.
+- **Everyday PDF reader (`Read` mode):** Opening a single PDF launches straight into a fast continuous vertical reader with dynamic crisp zoom (`50%–300%`, `Ctrl+Wheel`, Fit Width / Fit Page), collapsible **Outline / Table of Contents** (`T`), full-document async **`Ctrl+F` search** with accent match highlights, **drag-to-select text + `Ctrl+C` copy**, and quick **Go to page** (`G`).
+- **Visual page workbench (`Pages` mode):** Press `Tab` anytime to flip into the responsive thumbnail grid — drag-and-drop or keyboard-reorder pages, multi-select, rotate with instant zero-flicker feedback, duplicate, delete, or reverse page order.
 - **Mix PDFs and images:** Open or drag-and-drop multiple PDFs and images (PNG, JPEG, WebP, BMP, TIFF) into one unified document.
-- **Full-page preview:** Press `Space` (or double-click any page) for a high-resolution preview with live rotation and page stepping.
 - **Split & extract:** Extract selected pages into a new PDF, split right after the focused page, split one PDF per page, split every N pages, or split by custom ranges (`1-3, 4-6, 7`).
 - **Local compression:** Shrink scans and large PDFs with `Smallest (72 dpi)`, `Balanced (150 dpi)`, or `Print quality (300 dpi)` presets via Ghostscript, reporting exact before/after size savings.
-- **Safe by default:** Unlimited-feel undo/redo (100 steps), content-based dirty tracking, unsaved-change prompt on quit, and atomic saves via `QSaveFile` (`setDirectWriteFallback(false)`). Original files are never silently overwritten.
+- **Safe by default:** 100-step undo/redo, content-based dirty tracking, unsaved-change prompt on quit, and atomic saves via `QSaveFile` (`setDirectWriteFallback(false)`). Original files are never silently overwritten.
 - **Headless CLI for scripts & agents:** Every operation runs without a display (`--json` supported), plus a bundled agent skill (`sheaf skill install`).
 
 ## Keyboard Shortcuts
 
 | Keys | Action |
 | --- | --- |
+| `Tab` | Switch between `Pages` and `Read` modes |
 | `O` / `Ctrl+O` | Open PDFs or images |
 | `A` | Add (append) PDFs or images |
-| `Arrows` / `H` `J` `K` `L` | Move focus across pages |
-| `Space` / `Return` | Preview focused page |
-| `X` / `Ctrl+A` / `Esc` | Toggle selection / select all / clear selection |
+| `Ctrl+F` | Find text in document (`Enter` / `Shift+Enter` next / previous) |
+| `T` / `G` / `F` | Toggle outline / Go to page / Toggle Fit width & Fit page |
+| `Ctrl+C` / `Ctrl+Shift+C` | Copy selected text / Copy full page text |
+| `Arrows` or `H` `J` `K` `L` | Scroll (Read) or move focus (Pages) |
+| `Space` / `PgUp` / `PgDn` | Read page (Pages) / Scroll by screen (Read) |
+| `X` / `Ctrl+A` / `Esc` | Toggle selection / select all / clear or exit |
 | `R` / `Shift+R` | Rotate clockwise / counterclockwise |
 | `[` / `]` or `Shift+Left` / `Shift+Right` | Move selected pages earlier / later |
-| `D` | Duplicate selected pages |
-| `Delete` / `Backspace` | Remove selected pages |
-| `E` | Extract selected pages to a new PDF |
-| `Shift+S` | Open Split PDF dialog |
-| `C` | Open Compress PDF dialog |
+| `D` / `Delete` | Duplicate / Remove selected pages |
+| `E` / `Shift+S` / `C` | Extract / Split / Compress PDF |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
-| `+` / `-` / `0` | Zoom thumbnails in / out / reset |
-| `?` | Show or hide shortcuts |
-| `Q` / `Ctrl+Q` | Quit (prompts if there are unsaved changes) |
+| `+` / `-` / `0` / `Ctrl+Wheel` | Zoom in / out / reset |
+| `?` / `Q` | Show shortcuts / Quit (prompts if unsaved) |
 
 ## Command Line
 
@@ -44,6 +45,8 @@ All CLI commands run headless without a display, exit `0` on success or `1` with
 
 ```bash
 sheaf info report.pdf --json
+sheaf text report.pdf --pages 1-3 --json
+sheaf search report.pdf "invoice" --json
 sheaf merge cover.png report.pdf appendix.pdf -o combined.pdf --json
 sheaf extract combined.pdf --pages 1,3-5,2r90,end -o trimmed.pdf --json
 sheaf rotate scan.pdf --degrees 90 --pages 2,4-6 -o fixed.pdf --json

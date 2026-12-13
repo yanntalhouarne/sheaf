@@ -3,7 +3,8 @@
     <file>Main.qml</file>
     <file>ToolbarButton.qml</file>
     <file>PageTile.qml</file>
-    <file>PreviewOverlay.qml</file>
+    <file>ReaderView.qml</file>
+    <file>GoToPageDialog.qml</file>
     <file>CompressDialog.qml</file>
     <file>SplitDialog.qml</file>
     <file>ConfirmDialog.qml</file>

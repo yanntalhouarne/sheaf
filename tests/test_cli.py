@@ -116,6 +116,15 @@ class SheafCliTests(unittest.TestCase):
             for item in render_data["images"]:
                 self.assertTrue(os.path.isfile(item["path"]))
 
+            # Extract text & search commands succeed cleanly on valid PDFs.
+            res = run_sheaf("text", merged, "--pages", "1", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(len(json.loads(res.stdout)["pages"]), 1)
+
+            res = run_sheaf("search", merged, "anything", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("matches", json.loads(res.stdout))
+
     def test_skill_print_and_install(self):
         res = run_sheaf("skill", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)

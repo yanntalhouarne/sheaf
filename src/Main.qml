@@ -31,28 +31,31 @@ ApplicationWindow {
     readonly property color dividerColor: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.12)
     readonly property color mutedInk: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.62)
 
-    // Thumbnail tile base width; zoomed with + / - / 0.
+    // Thumbnail tile base width; zoomed with + / - / 0 in Pages mode.
     property int tileWidth: 210
     property int dragFromIndex: -1
     property int dragTargetIndex: -1
     property bool forceClosing: false
     property string pendingConfirmAction: ""
 
-    readonly property bool dialogOpen: helpPopup.opened || compressDialog.opened || splitDialog.opened || confirmDialog.opened
-    readonly property bool gridKeysEnabled: !dialogOpen && !previewOverlay.opened
+    readonly property bool dialogOpen: helpPopup.opened || compressDialog.opened || splitDialog.opened
+        || confirmDialog.opened || goToPageDialog.opened
+    readonly property bool typing: dialogOpen || readerView.searchFocused
+    readonly property bool gridKeysEnabled: !typing && !backend.readMode
+    readonly property bool readKeysEnabled: !typing && backend.readMode
 
     function formatBytes(bytes) {
         void translator.language
-        var loc = Qt.locale()
+        const loc = Qt.locale()
         if (bytes < 1024)
-            return qsTr("%1 B").arg(bytes.toLocaleString(loc, 'f', 0))
-        var kb = bytes / 1024.0
+            return qsTr("%1 B").arg(Number(bytes).toLocaleString(loc, 'f', 0))
+        const kb = bytes / 1024.0
         if (kb < 1024.0)
-            return qsTr("%1 KB").arg(kb.toLocaleString(loc, 'f', kb < 10 ? 1 : 0))
-        var mb = kb / 1024.0
+            return qsTr("%1 KB").arg(Number(kb).toLocaleString(loc, 'f', kb < 10 ? 1 : 0))
+        const mb = kb / 1024.0
         if (mb < 1024.0)
-            return qsTr("%1 MB").arg(mb.toLocaleString(loc, 'f', mb < 10 ? 2 : 1))
-        return qsTr("%1 GB").arg((mb / 1024.0).toLocaleString(loc, 'f', 2))
+            return qsTr("%1 MB").arg(Number(mb).toLocaleString(loc, 'f', mb < 10 ? 2 : 1))
+        return qsTr("%1 GB").arg(Number(mb / 1024.0).toLocaleString(loc, 'f', 2))
     }
 
     function requestQuit() {
@@ -87,16 +90,17 @@ ApplicationWindow {
         }
     }
 
-    // ---- Keyboard shortcuts (window-scoped) --------------------------------
+    // ---- Shared keyboard shortcuts (window-scoped) -------------------------
 
     Shortcut {
         sequence: "?"
         enabled: !compressDialog.opened && !splitDialog.opened && !confirmDialog.opened
+            && !goToPageDialog.opened && !readerView.searchFocused
         onActivated: helpPopup.opened ? helpPopup.close() : helpPopup.open()
     }
     Shortcut {
         sequence: "Q"
-        enabled: win.gridKeysEnabled
+        enabled: !win.typing
         onActivated: win.requestQuit()
     }
     Shortcut {
@@ -105,19 +109,33 @@ ApplicationWindow {
         onActivated: win.requestQuit()
     }
     Shortcut {
+        sequence: "Tab"
+        enabled: !win.typing && !backend.empty
+        onActivated: backend.readMode = !backend.readMode
+    }
+    Shortcut {
         sequence: "O"
-        enabled: win.gridKeysEnabled && !backend.busy
+        enabled: !win.typing && !backend.busy
         onActivated: win.requestOpenReplacing()
     }
     Shortcut {
         sequence: "Ctrl+O"
-        enabled: win.gridKeysEnabled && !backend.busy
+        enabled: !win.dialogOpen && !backend.busy
         onActivated: win.requestOpenReplacing()
     }
     Shortcut {
         sequence: "A"
-        enabled: win.gridKeysEnabled && !backend.busy
+        enabled: !win.typing && !backend.busy
         onActivated: backend.addFilesDialog()
+    }
+    Shortcut {
+        sequence: "Ctrl+F"
+        enabled: !win.dialogOpen && !backend.empty
+        onActivated: {
+            if (!backend.readMode)
+                backend.readMode = true
+            readerView.openFind()
+        }
     }
     Shortcut {
         sequence: "Ctrl+S"
@@ -131,24 +149,112 @@ ApplicationWindow {
     }
     Shortcut {
         sequences: [StandardKey.Undo]
-        enabled: !win.dialogOpen && backend.canUndo && !backend.busy
+        enabled: !win.dialogOpen && !readerView.searchFocused && backend.canUndo && !backend.busy
         onActivated: backend.undo()
     }
     Shortcut {
         sequences: [StandardKey.Redo]
-        enabled: !win.dialogOpen && backend.canRedo && !backend.busy
+        enabled: !win.dialogOpen && !readerView.searchFocused && backend.canRedo && !backend.busy
         onActivated: backend.redo()
     }
     Shortcut {
         sequence: "R"
-        enabled: !win.dialogOpen && !backend.empty && !backend.busy
+        enabled: !win.typing && !backend.empty && !backend.busy
         onActivated: backend.rotateSelected(90)
     }
     Shortcut {
         sequence: "Shift+R"
-        enabled: !win.dialogOpen && !backend.empty && !backend.busy
+        enabled: !win.typing && !backend.empty && !backend.busy
         onActivated: backend.rotateSelected(-90)
     }
+    Shortcut {
+        sequence: "G"
+        enabled: !win.typing && !backend.empty
+        onActivated: goToPageDialog.open()
+    }
+    Shortcut {
+        sequence: "E"
+        enabled: !win.typing && !backend.empty && !backend.busy
+        onActivated: backend.requestExtractSelected()
+    }
+    Shortcut {
+        sequence: "Shift+S"
+        enabled: !win.typing && !backend.empty && !backend.busy
+        onActivated: splitDialog.open()
+    }
+    Shortcut {
+        sequence: "C"
+        enabled: !win.typing && !backend.empty && !backend.busy
+        onActivated: compressDialog.open()
+    }
+
+    // ---- Read mode shortcuts -----------------------------------------------
+
+    Shortcut {
+        sequence: "T"
+        enabled: win.readKeysEnabled && !backend.empty
+        onActivated: readerView.toggleOutline()
+    }
+    Shortcut {
+        sequence: "F"
+        enabled: win.readKeysEnabled && !backend.empty
+        onActivated: readerView.toggleFitMode()
+    }
+    Shortcut {
+        sequence: "Ctrl+C"
+        enabled: !win.dialogOpen && !readerView.searchFocused && backend.readMode && !backend.empty
+        onActivated: readerView.copySelectionOrPage()
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+C"
+        enabled: !win.dialogOpen && !backend.empty
+        onActivated: backend.copyCurrentPageText()
+    }
+    Shortcut {
+        sequences: ["Down", "J"]
+        enabled: win.readKeysEnabled && !backend.empty
+        onActivated: readerView.scrollBy(120)
+    }
+    Shortcut {
+        sequences: ["Up", "K"]
+        enabled: win.readKeysEnabled && !backend.empty
+        onActivated: readerView.scrollBy(-120)
+    }
+    Shortcut {
+        sequences: ["PgDown", "Space"]
+        enabled: win.readKeysEnabled && !backend.empty
+        onActivated: readerView.scrollPage(1)
+    }
+    Shortcut {
+        sequences: ["PgUp", "Shift+Space"]
+        enabled: win.readKeysEnabled && !backend.empty
+        onActivated: readerView.scrollPage(-1)
+    }
+    Shortcut {
+        sequences: ["Left", "H"]
+        enabled: win.readKeysEnabled && !backend.empty
+        onActivated: backend.jumpToPage(Math.max(0, backend.currentIndex - 1))
+    }
+    Shortcut {
+        sequences: ["Right", "L"]
+        enabled: win.readKeysEnabled && !backend.empty
+        onActivated: backend.jumpToPage(Math.min(backend.pageCount - 1, backend.currentIndex + 1))
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: !win.dialogOpen && backend.readMode && !readerView.searchFocused
+        onActivated: {
+            if (readerView.findOpen)
+                readerView.closeFind()
+            else if (readerView.hasSelection)
+                readerView.clearSelection()
+            else
+                backend.readMode = false
+        }
+    }
+
+    // ---- Organize (Pages) mode shortcuts -----------------------------------
+
     Shortcut {
         sequence: "D"
         enabled: win.gridKeysEnabled && !backend.empty && !backend.busy
@@ -180,21 +286,6 @@ ApplicationWindow {
         onActivated: backend.moveSelectedBy(win.rightToLeft ? -1 : 1)
     }
     Shortcut {
-        sequence: "E"
-        enabled: win.gridKeysEnabled && !backend.empty && !backend.busy
-        onActivated: backend.requestExtractSelected()
-    }
-    Shortcut {
-        sequence: "Shift+S"
-        enabled: win.gridKeysEnabled && !backend.empty && !backend.busy
-        onActivated: splitDialog.open()
-    }
-    Shortcut {
-        sequence: "C"
-        enabled: win.gridKeysEnabled && !backend.empty && !backend.busy
-        onActivated: compressDialog.open()
-    }
-    Shortcut {
         sequence: "X"
         enabled: win.gridKeysEnabled && !backend.empty
         onActivated: backend.toggleSelect(backend.currentIndex)
@@ -210,28 +301,23 @@ ApplicationWindow {
         onActivated: backend.clearSelection()
     }
     Shortcut {
-        sequence: "Space"
-        enabled: !win.dialogOpen && !backend.empty
-        onActivated: previewOverlay.opened ? previewOverlay.close() : previewOverlay.open()
-    }
-    Shortcut {
-        sequence: "Return"
+        sequences: ["Space", "Return"]
         enabled: win.gridKeysEnabled && !backend.empty
-        onActivated: previewOverlay.open()
+        onActivated: backend.readMode = true
     }
     Shortcut {
         sequences: ["Left", "H"]
-        enabled: !win.dialogOpen && !backend.empty
+        enabled: win.gridKeysEnabled && !backend.empty
         onActivated: {
-            var step = win.rightToLeft ? 1 : -1
+            const step = win.rightToLeft ? 1 : -1
             backend.currentIndex = Math.max(0, Math.min(backend.pageCount - 1, backend.currentIndex + step))
         }
     }
     Shortcut {
         sequences: ["Right", "L"]
-        enabled: !win.dialogOpen && !backend.empty
+        enabled: win.gridKeysEnabled && !backend.empty
         onActivated: {
-            var step = win.rightToLeft ? -1 : 1
+            const step = win.rightToLeft ? -1 : 1
             backend.currentIndex = Math.max(0, Math.min(backend.pageCount - 1, backend.currentIndex + step))
         }
     }
@@ -245,27 +331,49 @@ ApplicationWindow {
         enabled: win.gridKeysEnabled && !backend.empty
         onActivated: backend.currentIndex = Math.min(backend.pageCount - 1, backend.currentIndex + grid.columns)
     }
+
+    // ---- Zoom (works in both Pages and Read modes) -------------------------
+
     Shortcut {
-        sequences: ["+", "="]
-        enabled: win.gridKeysEnabled && !backend.empty
-        onActivated: win.tileWidth = Math.min(340, win.tileWidth + 28)
+        sequences: ["+", "=", "Ctrl++", "Ctrl+="]
+        enabled: !win.typing && !backend.empty
+        onActivated: {
+            if (backend.readMode)
+                readerView.zoomIn()
+            else
+                win.tileWidth = Math.min(340, win.tileWidth + 28)
+        }
     }
     Shortcut {
-        sequence: "-"
-        enabled: win.gridKeysEnabled && !backend.empty
-        onActivated: win.tileWidth = Math.max(140, win.tileWidth - 28)
+        sequences: ["-", "Ctrl+-"]
+        enabled: !win.typing && !backend.empty
+        onActivated: {
+            if (backend.readMode)
+                readerView.zoomOut()
+            else
+                win.tileWidth = Math.max(140, win.tileWidth - 28)
+        }
     }
     Shortcut {
-        sequence: "0"
-        enabled: win.gridKeysEnabled && !backend.empty
-        onActivated: win.tileWidth = 210
+        sequences: ["0", "Ctrl+0"]
+        enabled: !win.typing && !backend.empty
+        onActivated: {
+            if (backend.readMode)
+                readerView.resetZoom()
+            else
+                win.tileWidth = 210
+        }
     }
 
     Connections {
         target: backend
         function onCurrentIndexChanged() {
-            if (backend.currentIndex >= 0 && backend.currentIndex < grid.count)
+            if (!backend.readMode && backend.currentIndex >= 0 && backend.currentIndex < grid.count)
                 grid.positionViewAtIndex(backend.currentIndex, GridView.Contain)
+        }
+        function onPageJumpRequested(idx) {
+            if (!backend.readMode && idx >= 0 && idx < grid.count)
+                grid.positionViewAtIndex(idx, GridView.Contain)
         }
     }
 
@@ -292,10 +400,49 @@ ApplicationWindow {
                     anchors.rightMargin: 16
                     spacing: 8
 
-                    // Left: Document identity + page/selection summary.
+                    // Left: Document identity + mode switcher.
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 10
+
+                        // Crisp Pages | Read mode toggle when a document is open.
+                        Rectangle {
+                            objectName: "modeSwitch"
+                            visible: !backend.empty
+                            Layout.preferredHeight: 34
+                            Layout.preferredWidth: modeRow.implicitWidth + 6
+                            radius: Math.min(6, theme.radius)
+                            color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.07)
+                            border.width: 1
+                            border.color: win.dividerColor
+
+                            RowLayout {
+                                id: modeRow
+                                anchors.centerIn: parent
+                                spacing: 2
+
+                                ToolbarButton {
+                                    objectName: "pagesModeButton"
+                                    implicitHeight: 28
+                                    leftPadding: 10
+                                    rightPadding: 10
+                                    text: qsTr("Pages")
+                                    hint: qsTr("Organize pages (Tab)")
+                                    highlighted: !backend.readMode
+                                    onClicked: backend.readMode = false
+                                }
+                                ToolbarButton {
+                                    objectName: "readModeButton"
+                                    implicitHeight: 28
+                                    leftPadding: 10
+                                    rightPadding: 10
+                                    text: qsTr("Read")
+                                    hint: qsTr("Read document (Tab)")
+                                    highlighted: backend.readMode
+                                    onClicked: backend.readMode = true
+                                }
+                            }
+                        }
 
                         Label {
                             objectName: "headerTitle"
@@ -303,7 +450,7 @@ ApplicationWindow {
                             font.pixelSize: 15
                             font.weight: Font.DemiBold
                             elide: Text.ElideMiddle
-                            Layout.maximumWidth: 260
+                            Layout.maximumWidth: 220
                             horizontalAlignment: Text.AlignLeft
                         }
 
@@ -321,8 +468,8 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             text: {
                                 void translator.language
-                                var total = qsTr("%Ln pages", "", backend.pageCount)
-                                if (backend.selectedCount > 0)
+                                const total = qsTr("%Ln pages", "", backend.pageCount)
+                                if (!backend.readMode && backend.selectedCount > 0)
                                     return qsTr("%Ln selected", "", backend.selectedCount) + " · " + total
                                 return total + " · " + win.formatBytes(backend.estimatedBytes)
                             }
@@ -338,9 +485,28 @@ ApplicationWindow {
                         }
                     }
 
-                    // Right: Single-row crisp actions.
+                    // Right: Context-aware actions.
+                    ToolbarButton {
+                        objectName: "outlineButton"
+                        visible: !backend.empty && backend.readMode
+                        text: qsTr("Outline")
+                        hint: qsTr("Toggle table of contents (T)")
+                        highlighted: readerView.outlineOpen
+                        onClicked: readerView.toggleOutline()
+                    }
+
+                    ToolbarButton {
+                        objectName: "findButton"
+                        visible: !backend.empty && backend.readMode
+                        text: qsTr("Find")
+                        hint: qsTr("Find in document (Ctrl+F)")
+                        highlighted: readerView.findOpen
+                        onClicked: readerView.findOpen ? readerView.closeFind() : readerView.openFind()
+                    }
+
                     ToolbarButton {
                         objectName: "addButton"
+                        visible: backend.empty || !backend.readMode
                         text: backend.empty ? qsTr("Open") : qsTr("Add")
                         hint: backend.empty ? qsTr("Open PDFs or images (O)") : qsTr("Add PDFs or images (A)")
                         enabled: !backend.busy
@@ -358,7 +524,7 @@ ApplicationWindow {
 
                     ToolbarButton {
                         objectName: "extractButton"
-                        visible: !backend.empty
+                        visible: !backend.empty && !backend.readMode
                         text: qsTr("Extract")
                         hint: qsTr("Save selected pages as a new PDF (E)")
                         enabled: !backend.busy
@@ -367,7 +533,7 @@ ApplicationWindow {
 
                     ToolbarButton {
                         objectName: "splitButton"
-                        visible: !backend.empty
+                        visible: !backend.empty && !backend.readMode
                         text: qsTr("Split")
                         hint: qsTr("Split into multiple PDFs (Shift+S)")
                         enabled: !backend.busy
@@ -376,7 +542,7 @@ ApplicationWindow {
 
                     ToolbarButton {
                         objectName: "compressButton"
-                        visible: !backend.empty
+                        visible: !backend.empty && !backend.readMode
                         text: qsTr("Compress")
                         hint: qsTr("Save a compressed copy (C)")
                         enabled: !backend.busy
@@ -385,7 +551,7 @@ ApplicationWindow {
 
                     ToolbarButton {
                         objectName: "saveButton"
-                        visible: !backend.empty
+                        visible: !backend.empty && (!backend.readMode || backend.dirty)
                         text: qsTr("Save")
                         hint: qsTr("Save PDF (Ctrl+S)")
                         highlighted: backend.dirty
@@ -413,142 +579,156 @@ ApplicationWindow {
                 }
             }
 
-            // Main workspace: empty drop state or thumbnail grid.
+            // Main workspace: Empty (0) | Pages Grid (1) | Reader (2).
             Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
 
-                // Empty landing state.
-                ColumnLayout {
-                    id: emptyState
-                    objectName: "emptyState"
-                    anchors.centerIn: parent
-                    width: Math.min(parent.width - 64, 480)
-                    visible: backend.empty
-                    spacing: 16
-
-                    Image {
-                        Layout.alignment: Qt.AlignHCenter
-                        Layout.preferredWidth: 72
-                        Layout.preferredHeight: 72
-                        source: "qrc:/sheaf.svg"
-                        sourceSize.width: 144
-                        sourceSize.height: 144
-                        smooth: true
-                    }
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: qsTr("Drop PDFs or images here")
-                        font.pixelSize: 24
-                        font.weight: Font.DemiBold
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.Wrap
-                    }
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: qsTr("Merge, reorder, rotate, split, extract, and compress PDFs locally. Originals are never overwritten.")
-                        font.pixelSize: 13
-                        color: win.mutedInk
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.Wrap
-                    }
-
-                    ToolbarButton {
-                        id: emptyOpenButton
-                        objectName: "emptyOpenButton"
-                        Layout.alignment: Qt.AlignHCenter
-                        Layout.topMargin: 6
-                        implicitHeight: 40
-                        leftPadding: 20
-                        rightPadding: 20
-                        text: qsTr("Open PDFs or Images")
-                        highlighted: true
-                        onClicked: backend.openFilesDialog()
-                    }
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: qsTr("Press O to open · ? for shortcuts")
-                        font.pixelSize: 12
-                        color: win.mutedInk
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.Wrap
-                    }
-                }
-
-                // Responsive page thumbnail grid.
-                GridView {
-                    id: grid
-                    objectName: "pageGrid"
+                StackLayout {
                     anchors.fill: parent
-                    anchors.margins: 12
-                    visible: !backend.empty
-                    clip: true
-                    boundsBehavior: Flickable.StopAtBounds
-                    model: backend.pages
+                    currentIndex: backend.empty ? 0 : (backend.readMode ? 2 : 1)
 
-                    readonly property int columns: Math.max(1, Math.floor(Math.max(1, width) / win.tileWidth))
-                    cellWidth: Math.floor(Math.max(win.tileWidth, width) / columns)
-                    cellHeight: Math.round(cellWidth * 1.28)
+                    // 0: Empty landing state.
+                    Item {
+                        ColumnLayout {
+                            id: emptyState
+                            objectName: "emptyState"
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width - 64, 480)
+                            spacing: 16
 
-                    ScrollBar.vertical: ScrollBar {
-                        policy: ScrollBar.AsNeeded
-                    }
+                            Image {
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.preferredWidth: 72
+                                Layout.preferredHeight: 72
+                                source: "qrc:/sheaf.svg"
+                                sourceSize.width: 144
+                                sourceSize.height: 144
+                                smooth: true
+                            }
 
-                    delegate: PageTile {
-                        width: grid.cellWidth
-                        height: grid.cellHeight
-                        isCurrent: backend.currentIndex === index
-                        showSourceTag: backend.sourceFileCount > 1
-                        renderGeneration: backend.renderGeneration
-                        isBeingDragged: win.dragFromIndex === index
-                        isDragTarget: win.dragFromIndex >= 0
-                            && win.dragTargetIndex === index
-                            && win.dragTargetIndex !== win.dragFromIndex
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Drop PDFs or images here")
+                                font.pixelSize: 24
+                                font.weight: Font.DemiBold
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                            }
 
-                        onActivated: function(idx, modifiers) {
-                            if (modifiers & Qt.ShiftModifier) {
-                                backend.selectRangeTo(idx)
-                            } else if (modifiers & Qt.ControlModifier) {
-                                backend.toggleSelect(idx)
-                            } else {
-                                backend.clearSelection()
-                                backend.currentIndex = idx
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Read, search, merge, reorder, rotate, split, extract, and compress PDFs locally. Originals are never overwritten.")
+                                font.pixelSize: 13
+                                color: win.mutedInk
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                            }
+
+                            ToolbarButton {
+                                id: emptyOpenButton
+                                objectName: "emptyOpenButton"
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.topMargin: 6
+                                implicitHeight: 40
+                                leftPadding: 20
+                                rightPadding: 20
+                                text: qsTr("Open PDFs or Images")
+                                highlighted: true
+                                onClicked: backend.openFilesDialog()
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Press O to open · ? for shortcuts")
+                                font.pixelSize: 12
+                                color: win.mutedInk
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
                             }
                         }
-                        onPreviewRequested: function(idx) {
-                            backend.currentIndex = idx
-                            previewOverlay.open()
+                    }
+
+                    // 1: Organize page thumbnail grid.
+                    Item {
+                        GridView {
+                            id: grid
+                            objectName: "pageGrid"
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            clip: true
+                            boundsBehavior: Flickable.StopAtBounds
+                            model: backend.pages
+
+                            readonly property int columns: Math.max(1, Math.floor(Math.max(1, width) / win.tileWidth))
+                            cellWidth: Math.floor(Math.max(win.tileWidth, width) / columns)
+                            cellHeight: Math.round(cellWidth * 1.28)
+
+                            ScrollBar.vertical: ScrollBar {
+                                policy: ScrollBar.AsNeeded
+                            }
+
+                            delegate: PageTile {
+                                width: grid.cellWidth
+                                height: grid.cellHeight
+                                isCurrent: backend.currentIndex === index
+                                showSourceTag: backend.sourceFileCount > 1
+                                renderGeneration: backend.renderGeneration
+                                isBeingDragged: win.dragFromIndex === index
+                                isDragTarget: win.dragFromIndex >= 0
+                                    && win.dragTargetIndex === index
+                                    && win.dragTargetIndex !== win.dragFromIndex
+
+                                onActivated: function(idx, modifiers) {
+                                    if (modifiers & Qt.ShiftModifier) {
+                                        backend.selectRangeTo(idx)
+                                    } else if (modifiers & Qt.ControlModifier) {
+                                        backend.toggleSelect(idx)
+                                    } else {
+                                        backend.clearSelection()
+                                        backend.currentIndex = idx
+                                    }
+                                }
+                                onPreviewRequested: function(idx) {
+                                    backend.currentIndex = idx
+                                    backend.readMode = true
+                                }
+                                onToggleSelection: function(idx) {
+                                    backend.toggleSelect(idx)
+                                }
+                                onRotateClicked: function(idx, delta) {
+                                    backend.rotateAt(idx, delta)
+                                }
+                                onDeleteClicked: function(idx) {
+                                    backend.deleteAt(idx)
+                                }
+                                onDragMoved: function(fromIdx, sceneX, sceneY) {
+                                    win.dragFromIndex = fromIdx
+                                    const localPt = grid.mapFromItem(null, sceneX, sceneY)
+                                    const hit = grid.indexAt(localPt.x + grid.contentX, localPt.y + grid.contentY)
+                                    win.dragTargetIndex = hit >= 0 ? hit : fromIdx
+                                }
+                                onDragDropped: function(fromIdx, sceneX, sceneY) {
+                                    const localPt = grid.mapFromItem(null, sceneX, sceneY)
+                                    const hit = grid.indexAt(localPt.x + grid.contentX, localPt.y + grid.contentY)
+                                    win.clearDragState()
+                                    if (hit >= 0 && hit !== fromIdx)
+                                        backend.movePage(fromIdx, hit)
+                                }
+                                onDragCanceled: win.clearDragState()
+                            }
                         }
-                        onToggleSelection: function(idx) {
-                            backend.toggleSelect(idx)
-                        }
-                        onRotateClicked: function(idx, delta) {
-                            backend.rotateAt(idx, delta)
-                        }
-                        onDeleteClicked: function(idx) {
-                            backend.deleteAt(idx)
-                        }
-                        onDragMoved: function(fromIdx, sceneX, sceneY) {
-                            win.dragFromIndex = fromIdx
-                            var localPt = grid.mapFromItem(null, sceneX, sceneY)
-                            var hit = grid.indexAt(localPt.x + grid.contentX, localPt.y + grid.contentY)
-                            win.dragTargetIndex = hit >= 0 ? hit : fromIdx
-                        }
-                        onDragDropped: function(fromIdx, sceneX, sceneY) {
-                            var localPt = grid.mapFromItem(null, sceneX, sceneY)
-                            var hit = grid.indexAt(localPt.x + grid.contentX, localPt.y + grid.contentY)
-                            win.clearDragState()
-                            if (hit >= 0 && hit !== fromIdx)
-                                backend.movePage(fromIdx, hit)
-                        }
-                        onDragCanceled: win.clearDragState()
+                    }
+
+                    // 2: Continuous PDF reader.
+                    ReaderView {
+                        id: readerView
+                        objectName: "readerView"
+                        rightToLeft: win.rightToLeft
                     }
                 }
 
-                // External file drag-and-drop overlay (works both when empty and populated).
+                // External file drag-and-drop overlay (works in every mode).
                 DropArea {
                     id: dropArea
                     anchors.fill: parent
@@ -585,7 +765,7 @@ ApplicationWindow {
             // Slim bottom status bar.
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 36
+                Layout.preferredHeight: 38
                 color: win.barSurface
 
                 Rectangle {
@@ -618,10 +798,12 @@ ApplicationWindow {
                                 return backend.busyText
                             if (backend.statusText !== "")
                                 return backend.statusText
+                            if (!backend.empty && backend.readMode)
+                                return qsTr("Ctrl+F find · Drag text + Ctrl+C copy · G jump · T outline · Tab pages")
                             if (!backend.empty && backend.selectedCount > 0)
                                 return qsTr("R rotate · [ ] move · D duplicate · E extract · Del remove · Esc clear")
                             if (!backend.empty)
-                                return qsTr("Space preview · X select · R rotate · [ ] reorder · Drag tiles to rearrange")
+                                return qsTr("Tab read · X select · R rotate · [ ] reorder · Drag tiles to rearrange")
                             return qsTr("Ready")
                         }
                         font.pixelSize: 12
@@ -630,44 +812,93 @@ ApplicationWindow {
                         horizontalAlignment: Text.AlignLeft
                     }
 
-                    // Focused page physical dimensions.
-                    Label {
-                        visible: !backend.empty && backend.currentWidthPt > 0
+                    // Clickable page indicator (opens Go-to-page dialog).
+                    ToolbarButton {
+                        objectName: "pageJumpButton"
+                        visible: !backend.empty && backend.readMode
+                        implicitHeight: 26
+                        leftPadding: 10
+                        rightPadding: 10
                         text: {
                             void translator.language
-                            var loc = Qt.locale()
-                            var mmW = (backend.currentWidthPt * 25.4 / 72.0).toLocaleString(loc, 'f', 0)
-                            var mmH = (backend.currentHeightPt * 25.4 / 72.0).toLocaleString(loc, 'f', 0)
+                            const cur = Number(Math.max(1, backend.currentIndex + 1)).toLocaleString(Qt.locale(), 'f', 0)
+                            const tot = Number(backend.pageCount).toLocaleString(Qt.locale(), 'f', 0)
+                            return qsTr("Page %1 / %2").arg(cur).arg(tot)
+                        }
+                        hint: qsTr("Jump to page (G)")
+                        onClicked: goToPageDialog.open()
+                    }
+
+                    // Focused page physical dimensions (Pages mode).
+                    Label {
+                        visible: !backend.empty && !backend.readMode && backend.currentWidthPt > 0
+                        text: {
+                            void translator.language
+                            const loc = Qt.locale()
+                            const mmW = Number(backend.currentWidthPt * 25.4 / 72.0).toLocaleString(loc, 'f', 0)
+                            const mmH = Number(backend.currentHeightPt * 25.4 / 72.0).toLocaleString(loc, 'f', 0)
                             return qsTr("%1 × %2 mm").arg(mmW).arg(mmH)
                         }
                         font.pixelSize: 12
                         color: win.mutedInk
                     }
 
-                    // Compact grid zoom controls.
+                    // Fit mode toggle (Read mode).
+                    ToolbarButton {
+                        visible: !backend.empty && backend.readMode
+                        implicitHeight: 26
+                        leftPadding: 10
+                        rightPadding: 10
+                        text: readerView.fitMode === "page" ? qsTr("Fit page") : qsTr("Fit width")
+                        hint: qsTr("Toggle fit width / fit page (F)")
+                        onClicked: readerView.toggleFitMode()
+                    }
+
+                    // Zoom percent readout (Read mode).
+                    Label {
+                        visible: !backend.empty && backend.readMode
+                        text: {
+                            void translator.language
+                            return Number(readerView.effectiveZoomPercent).toLocaleString(Qt.locale(), 'f', 0) + "%"
+                        }
+                        font.pixelSize: 12
+                        color: win.mutedInk
+                    }
+
+                    // Compact zoom controls (both modes).
                     RowLayout {
                         visible: !backend.empty
                         spacing: 4
 
                         ToolbarButton {
                             text: "−"
-                            hint: qsTr("Smaller thumbnails (-)")
+                            hint: backend.readMode ? qsTr("Zoom out (-)") : qsTr("Smaller thumbnails (-)")
                             implicitWidth: 26
-                            implicitHeight: 24
+                            implicitHeight: 26
                             leftPadding: 0
                             rightPadding: 0
-                            enabled: win.tileWidth > 140
-                            onClicked: win.tileWidth = Math.max(140, win.tileWidth - 28)
+                            enabled: backend.readMode ? readerView.effectiveZoomPercent > 50 : win.tileWidth > 140
+                            onClicked: {
+                                if (backend.readMode)
+                                    readerView.zoomOut()
+                                else
+                                    win.tileWidth = Math.max(140, win.tileWidth - 28)
+                            }
                         }
                         ToolbarButton {
                             text: "+"
-                            hint: qsTr("Larger thumbnails (+)")
+                            hint: backend.readMode ? qsTr("Zoom in (+)") : qsTr("Larger thumbnails (+)")
                             implicitWidth: 26
-                            implicitHeight: 24
+                            implicitHeight: 26
                             leftPadding: 0
                             rightPadding: 0
-                            enabled: win.tileWidth < 340
-                            onClicked: win.tileWidth = Math.min(340, win.tileWidth + 28)
+                            enabled: backend.readMode ? readerView.effectiveZoomPercent < 300 : win.tileWidth < 340
+                            onClicked: {
+                                if (backend.readMode)
+                                    readerView.zoomIn()
+                                else
+                                    win.tileWidth = Math.min(340, win.tileWidth + 28)
+                            }
                         }
                     }
                 }
@@ -675,10 +906,10 @@ ApplicationWindow {
         }
     }
 
-    // ---- Overlays & dialogs ------------------------------------------------
+    // ---- Dialogs & popups --------------------------------------------------
 
-    PreviewOverlay {
-        id: previewOverlay
+    GoToPageDialog {
+        id: goToPageDialog
         rightToLeft: win.rightToLeft
     }
 
@@ -709,7 +940,7 @@ ApplicationWindow {
             win.pendingConfirmAction = ""
         }
         onDiscardChosen: {
-            var action = win.pendingConfirmAction
+            const action = win.pendingConfirmAction
             win.pendingConfirmAction = ""
             if (action === "quit") {
                 win.forceClosing = true

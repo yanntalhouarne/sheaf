@@ -1,8 +1,10 @@
 #include "backend.h"
 
+#include <QClipboard>
 #include <QDir>
 #include <QEventLoopLocker>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QLocale>
 #include <QMetaObject>
 #include <QSet>
@@ -97,6 +99,16 @@ void Backend::setCurrentIndex(int index) {
     if (m_currentIndex >= 0)
         m_anchorIndex = m_currentIndex;
     emit currentIndexChanged();
+}
+
+void Backend::setReadMode(bool enabled) {
+    const bool next = enabled && !empty();
+    if (m_readMode == next)
+        return;
+    m_readMode = next;
+    emit readModeChanged();
+    if (m_readMode && m_currentIndex >= 0)
+        emit pageJumpRequested(m_currentIndex);
 }
 
 bool Backend::dirty() const {
@@ -214,6 +226,8 @@ bool Backend::openPaths(const QStringList &paths, bool append, int insertAt) {
         m_redoStack.clear();
         m_savedPath.clear();
         m_sourceSizes.clear();
+        m_sourceOutlines.clear();
+        clearSearch();
         if (m_provider)
             m_provider->resetSources();
         m_primarySourcePath = loaded.first().path;
@@ -225,6 +239,8 @@ bool Backend::openPaths(const QStringList &paths, bool append, int insertAt) {
     for (auto &src : loaded) {
         const int srcId = m_provider ? m_provider->registerSource(src.path, src.isImage) : 1;
         m_sourceSizes.insert(src.path, src.fileSize);
+        if (!src.outline.isEmpty())
+            m_sourceOutlines.insert(src.path, src.outline);
         m_lastFolder = QFileInfo(src.path).absolutePath();
         for (auto &page : src.pages) {
             page.id = m_nextPageId++;
@@ -238,17 +254,20 @@ bool Backend::openPaths(const QStringList &paths, bool append, int insertAt) {
     for (int i = 0; i < addedPages.size(); ++i)
         nextPages.insert(pos + i, addedPages.at(i));
 
-    // Opening a single PDF starts clean; opening multiple files or images at once
-    // starts unsaved so the user knows they've assembled a new merged document.
+    // Opening a single PDF starts clean in Read mode (like a native viewer);
+    // opening multiple files or images starts in Pages mode ready to assemble.
     if (replacing) {
-        if (loaded.size() == 1 && !loaded.first().isImage)
+        if (loaded.size() == 1 && !loaded.first().isImage) {
             m_savedPages = nextPages;
-        else
+        } else {
             m_savedPages.clear();
+        }
     }
 
     const int nextCurrent = replacing ? 0 : pos;
     applyPages(nextPages, nextCurrent, {});
+    if (replacing)
+        setReadMode(loaded.size() == 1 && !loaded.first().isImage);
     emit renderGenerationChanged();
 
     const int addedCount = addedPages.size();
@@ -283,17 +302,133 @@ void Backend::clearDocument() {
     m_primarySourcePath.clear();
     m_savedPath.clear();
     m_sourceSizes.clear();
+    m_sourceOutlines.clear();
+    clearSearch();
     if (m_provider)
         m_provider->resetSources();
     applyPages({}, -1, {});
+    setReadMode(false);
     emit renderGenerationChanged();
     clearStatus();
+}
+
+void Backend::jumpToPage(int index) {
+    if (m_model.count() == 0)
+        return;
+    const int clamped = std::clamp(index, 0, m_model.count() - 1);
+    setCurrentIndex(clamped);
+    emit pageJumpRequested(clamped);
+}
+
+void Backend::startSearch(const QString &query) {
+    const QString trimmed = query.trimmed();
+    ++m_searchGeneration;
+    m_searchQuery = trimmed;
+    m_searchHits.clear();
+    m_currentMatchIndex = -1;
+    m_matchRectsByPage.clear();
+
+    if (trimmed.isEmpty() || m_model.count() == 0) {
+        m_searching = false;
+        emit searchChanged();
+        return;
+    }
+
+    m_searching = true;
+    emit searchChanged();
+
+    const int gen = m_searchGeneration;
+    const QList<pdfops::PageSpec> snapshot = m_model.pages();
+    QThread *worker = QThread::create([this, gen, snapshot, trimmed]() {
+        QList<pdfops::SearchHit> hits = pdfops::searchPages(snapshot, trimmed);
+        QMetaObject::invokeMethod(
+            this,
+            [this, gen, hits = std::move(hits)]() mutable {
+                if (gen != m_searchGeneration)
+                    return;
+                m_searching = false;
+                m_searchHits = std::move(hits);
+                m_currentMatchIndex = m_searchHits.isEmpty() ? -1 : 0;
+                rebuildMatchRectMap();
+                emit searchChanged();
+                if (m_currentMatchIndex >= 0)
+                    focusActiveMatch();
+            },
+            Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void Backend::clearSearch() {
+    ++m_searchGeneration;
+    const bool had = !m_searchQuery.isEmpty() || m_searching || !m_searchHits.isEmpty();
+    m_searchQuery.clear();
+    m_searching = false;
+    m_searchHits.clear();
+    m_currentMatchIndex = -1;
+    m_matchRectsByPage.clear();
+    if (had)
+        emit searchChanged();
+}
+
+void Backend::nextMatch() {
+    if (m_searchHits.isEmpty())
+        return;
+    m_currentMatchIndex = (m_currentMatchIndex + 1) % m_searchHits.size();
+    rebuildMatchRectMap();
+    emit searchChanged();
+    focusActiveMatch();
+}
+
+void Backend::previousMatch() {
+    if (m_searchHits.isEmpty())
+        return;
+    m_currentMatchIndex = (m_currentMatchIndex - 1 + m_searchHits.size()) % m_searchHits.size();
+    rebuildMatchRectMap();
+    emit searchChanged();
+    focusActiveMatch();
+}
+
+QString Backend::extractRegionText(int pageIndex, qreal nx, qreal ny, qreal nw, qreal nh) const {
+    if (pageIndex < 0 || pageIndex >= m_model.count())
+        return {};
+    const QRectF region = (nw > 0.0 && nh > 0.0) ? QRectF(nx, ny, nw, nh) : QRectF();
+    return pdfops::extractPageText(m_model.pages().at(pageIndex), region);
+}
+
+bool Backend::copyTextRegion(int pageIndex, qreal nx, qreal ny, qreal nw, qreal nh) {
+    const QString text = extractRegionText(pageIndex, nx, ny, nw, nh);
+    if (text.isEmpty()) {
+        setStatusBuilder([] { return tr("No selectable text in selection"); });
+        return false;
+    }
+    if (QClipboard *cb = QGuiApplication::clipboard())
+        cb->setText(text);
+    setStatusBuilder([] { return tr("Copied selected text"); });
+    return true;
+}
+
+bool Backend::copyCurrentPageText() {
+    if (m_currentIndex < 0 || m_currentIndex >= m_model.count())
+        return false;
+    const QString text = extractRegionText(m_currentIndex, 0, 0, 0, 0);
+    if (text.isEmpty()) {
+        setStatusBuilder([] { return tr("No selectable text on this page"); });
+        return false;
+    }
+    if (QClipboard *cb = QGuiApplication::clipboard())
+        cb->setText(text);
+    setStatusBuilder([] { return tr("Copied page text"); });
+    return true;
 }
 
 void Backend::rotateSelected(int deltaDegrees) {
     if (m_busy)
         return;
-    const QList<int> targets = m_model.targetIndices(m_currentIndex);
+    const QList<int> targets = m_readMode
+                                   ? (m_currentIndex >= 0 ? QList<int>{m_currentIndex} : QList<int>{})
+                                   : m_model.targetIndices(m_currentIndex);
     if (targets.isEmpty())
         return;
 
@@ -372,7 +507,6 @@ void Backend::duplicateSelected() {
     QList<pdfops::PageSpec> next = m_model.pages();
     QSet<int> newSel;
     int firstNewIndex = -1;
-    // Insert from back to front so earlier indices stay valid.
     for (int i = targets.size() - 1; i >= 0; --i) {
         const int idx = targets[i];
         pdfops::PageSpec copy = next.at(idx);
@@ -632,8 +766,6 @@ void Backend::saveToPath(const QString &path, bool updateWorkspaceTarget, bool q
     const QString fileName = QFileInfo(path).fileName();
     setBusyBuilder(true, [fileName] { return tr("Saving %1…").arg(fileName); });
 
-    // Hold a QEventLoopLocker so closing the window mid-save still lets the
-    // atomic write finish cleanly before the process exits.
     auto locker = std::make_shared<QEventLoopLocker>();
     QThread *worker = QThread::create([this, pagesCopy, path, updateWorkspaceTarget, quitAfter, locker]() {
         QString err;
@@ -828,9 +960,16 @@ void Backend::applyPages(const QList<pdfops::PageSpec> &nextPages, int nextCurre
     m_currentIndex = nextPages.isEmpty() ? -1 : std::clamp(nextCurrent, 0, static_cast<int>(nextPages.size()) - 1);
     if (m_currentIndex >= 0)
         m_anchorIndex = m_currentIndex;
+    if (nextPages.isEmpty() && m_readMode) {
+        m_readMode = false;
+        emit readModeChanged();
+    }
     recomputeSourceMetrics();
+    rebuildOutlineModel();
     emit stateChanged();
     emit currentIndexChanged();
+    if (!m_searchQuery.isEmpty())
+        startSearch(m_searchQuery);
 }
 
 void Backend::recomputeSourceMetrics() {
@@ -844,6 +983,67 @@ void Backend::recomputeSourceMetrics() {
     }
     m_sourceFileCount = uniqueSources.size();
     m_estimatedBytes = total;
+}
+
+void Backend::rebuildOutlineModel() {
+    QVariantList next;
+    QSet<QString> seenSources;
+    const auto &curPages = m_model.pages();
+
+    // Map each (sourcePath, sourcePage) to its first live index in the workspace.
+    QHash<QString, int> pageIndexLookup;
+    for (int i = 0; i < curPages.size(); ++i) {
+        const auto &p = curPages.at(i);
+        const QString key = p.sourcePath + QLatin1Char('#') + QString::number(p.sourcePage);
+        if (!pageIndexLookup.contains(key))
+            pageIndexLookup.insert(key, i);
+    }
+
+    for (const auto &p : curPages) {
+        if (seenSources.contains(p.sourcePath))
+            continue;
+        seenSources.insert(p.sourcePath);
+        const auto entries = m_sourceOutlines.value(p.sourcePath);
+        for (const auto &entry : entries) {
+            const QString key = entry.sourcePath + QLatin1Char('#') + QString::number(entry.sourcePage);
+            if (!pageIndexLookup.contains(key))
+                continue;
+            next.append(QVariantMap{
+                {QStringLiteral("title"), entry.title},
+                {QStringLiteral("pageIndex"), pageIndexLookup.value(key)},
+                {QStringLiteral("depth"), entry.depth},
+            });
+        }
+    }
+
+    if (next != m_outlineItems) {
+        m_outlineItems = std::move(next);
+        emit outlineChanged();
+    }
+}
+
+void Backend::rebuildMatchRectMap() {
+    QVariantMap byPage;
+    for (int i = 0; i < m_searchHits.size(); ++i) {
+        const auto &hit = m_searchHits.at(i);
+        const QString key = QString::number(hit.pageIndex);
+        QVariantList list = byPage.value(key).toList();
+        list.append(QVariantMap{
+            {QStringLiteral("x"), hit.rect.x()},
+            {QStringLiteral("y"), hit.rect.y()},
+            {QStringLiteral("w"), hit.rect.width()},
+            {QStringLiteral("h"), hit.rect.height()},
+            {QStringLiteral("active"), i == m_currentMatchIndex},
+        });
+        byPage.insert(key, list);
+    }
+    m_matchRectsByPage = std::move(byPage);
+}
+
+void Backend::focusActiveMatch() {
+    if (m_currentMatchIndex < 0 || m_currentMatchIndex >= m_searchHits.size())
+        return;
+    jumpToPage(m_searchHits.at(m_currentMatchIndex).pageIndex);
 }
 
 QString Backend::suggestedFolder() const {
@@ -891,8 +1091,6 @@ void Backend::adoptSavedFile(const QString &path) {
     m_primarySourcePath = canonical;
     m_lastFolder = fi.absolutePath();
 
-    // Reload clean specs pointing at the saved file so subsequent renders and
-    // edits read the committed PDF rather than stale pre-save references.
     auto info = pdfops::inspectFile(canonical);
     if (!info) {
         m_savedPages = m_model.pages();
@@ -905,6 +1103,9 @@ void Backend::adoptSavedFile(const QString &path) {
     const int srcId = m_provider ? m_provider->registerSource(info->path, false) : 1;
     m_sourceSizes.clear();
     m_sourceSizes.insert(info->path, info->fileSize);
+    m_sourceOutlines.clear();
+    if (!info->outline.isEmpty())
+        m_sourceOutlines.insert(info->path, info->outline);
 
     QList<pdfops::PageSpec> reloaded;
     reloaded.reserve(info->pages.size());

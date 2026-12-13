@@ -13,6 +13,9 @@ Every command below runs headless (`--json` supported, exits `0` on success or `
 
 - Inspect a PDF or image:
   `sheaf info report.pdf --json`
+- Extract text or search inside a PDF:
+  `sheaf text report.pdf --pages 1-3 --json`
+  `sheaf search report.pdf "invoice" --json`
 - Merge PDFs and/or images (PNG, JPG, WebP, BMP, TIFF) into one PDF:
   `sheaf merge cover.png report.pdf appendix.pdf -o combined.pdf --json`
 - Extract, reorder, duplicate, or rotate pages (`1`-based, `end` supported, optional `r90`/`r180`/`r270` suffix):

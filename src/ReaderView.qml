@@ -1,0 +1,606 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+Item {
+    id: reader
+
+    property bool rightToLeft: false
+    property bool findOpen: false
+    property bool outlineOpen: false
+    property string fitMode: "width" // "width" | "page" | "manual"
+    property real zoomScale: 1.0
+
+    // Active drag-box text selection (normalized [0..1] in displayed page coordinates).
+    property int selectionPage: -1
+    property real selX: 0
+    property real selY: 0
+    property real selW: 0
+    property real selH: 0
+
+    readonly property bool searchFocused: findOpen && findField.activeFocus
+    readonly property bool hasSelection: selectionPage >= 0 && selW > 0.005 && selH > 0.005
+    readonly property color barSurface: Qt.tint(
+        theme.background,
+        Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, theme.light ? 0.04 : 0.055)
+    )
+    readonly property color dividerColor: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.12)
+    readonly property color mutedInk: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.62)
+
+    readonly property real baseWidthRef: Math.max(240, readerList.width - 48)
+    readonly property int effectiveZoomPercent: {
+        if (fitMode === "manual")
+            return Math.round(zoomScale * 100)
+        if (fitMode === "page" && backend.currentHeightPt > 0 && readerList.height > 40) {
+            const aspect = Math.max(0.35, Math.min(2.8, backend.currentWidthPt / backend.currentHeightPt))
+            const fitPageW = Math.min(baseWidthRef, (readerList.height - 36) * aspect)
+            return Math.max(10, Math.round((fitPageW / Math.max(1, baseWidthRef)) * 100))
+        }
+        return 100
+    }
+
+    property bool programmaticJump: false
+
+    function openFind() {
+        findOpen = true
+        findField.forceActiveFocus()
+        findField.selectAll()
+    }
+
+    function closeFind() {
+        findOpen = false
+        findField.focus = false
+        backend.clearSearch()
+    }
+
+    function toggleOutline() {
+        outlineOpen = !outlineOpen
+    }
+
+    function clearSelection() {
+        selectionPage = -1
+        selX = 0
+        selY = 0
+        selW = 0
+        selH = 0
+    }
+
+    function copySelectionOrPage() {
+        if (hasSelection) {
+            backend.copyTextRegion(selectionPage, selX, selY, selW, selH)
+            return true
+        }
+        return backend.copyCurrentPageText()
+    }
+
+    function enterManualZoomFromCurrent() {
+        if (fitMode !== "manual") {
+            zoomScale = Math.max(0.5, Math.min(3.0, effectiveZoomPercent / 100.0))
+            fitMode = "manual"
+        }
+    }
+
+    function zoomIn() {
+        enterManualZoomFromCurrent()
+        zoomScale = Math.min(3.0, Math.round((zoomScale + 0.15) * 100) / 100)
+    }
+
+    function zoomOut() {
+        enterManualZoomFromCurrent()
+        zoomScale = Math.max(0.5, Math.round((zoomScale - 0.15) * 100) / 100)
+    }
+
+    function toggleFitMode() {
+        fitMode = fitMode === "page" ? "width" : "page"
+        zoomScale = 1.0
+    }
+
+    function resetZoom() {
+        fitMode = "width"
+        zoomScale = 1.0
+    }
+
+    function scrollBy(dy) {
+        const maxY = Math.max(0, readerList.contentHeight - readerList.height)
+        readerList.contentY = Math.max(0, Math.min(maxY, readerList.contentY + dy))
+    }
+
+    function scrollPage(direction) {
+        scrollBy(direction * Math.max(180, readerList.height * 0.85))
+    }
+
+    function scrollToPage(idx) {
+        if (idx < 0 || idx >= readerList.count)
+            return
+        programmaticJump = true
+        readerList.positionViewAtIndex(idx, ListView.Beginning)
+        jumpResetTimer.restart()
+    }
+
+    Timer {
+        id: jumpResetTimer
+        interval: 80
+        onTriggered: reader.programmaticJump = false
+    }
+
+    Timer {
+        id: searchDebounce
+        interval: 160
+        onTriggered: backend.startSearch(findField.text)
+    }
+
+    Connections {
+        target: backend
+        function onPageJumpRequested(idx) {
+            if (backend.readMode)
+                reader.scrollToPage(idx)
+        }
+        function onStateChanged() {
+            reader.clearSelection()
+        }
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // Collapsible Find bar (Ctrl+F).
+        Rectangle {
+            id: findBar
+            objectName: "findBar"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 56
+            visible: reader.findOpen
+            color: reader.barSurface
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                anchors.topMargin: 4
+                anchors.bottomMargin: 4
+                spacing: 8
+
+                TextField {
+                    id: findField
+                    objectName: "findField"
+                    Layout.preferredWidth: 280
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: 420
+                    placeholderText: qsTr("Find in document…")
+                    Material.roundedScale: theme.radius
+                    onTextChanged: searchDebounce.restart()
+                    Keys.onEscapePressed: reader.closeFind()
+                    Keys.onReturnPressed: function(event) {
+                        searchDebounce.stop()
+                        if (text.trim() !== backend.searchQuery)
+                            backend.startSearch(text)
+                        else if (event.modifiers & Qt.ShiftModifier)
+                            backend.previousMatch()
+                        else
+                            backend.nextMatch()
+                    }
+                    Keys.onEnterPressed: function(event) {
+                        searchDebounce.stop()
+                        if (text.trim() !== backend.searchQuery)
+                            backend.startSearch(text)
+                        else if (event.modifiers & Qt.ShiftModifier)
+                            backend.previousMatch()
+                        else
+                            backend.nextMatch()
+                    }
+                }
+
+                Label {
+                    objectName: "findStatusLabel"
+                    text: {
+                        void translator.language
+                        if (backend.searching)
+                            return qsTr("Searching…")
+                        if (backend.searchQuery === "")
+                            return ""
+                        if (backend.searchMatchCount === 0)
+                            return qsTr("No matches")
+                        const cur = Number(backend.currentMatchIndex + 1).toLocaleString(Qt.locale(), 'f', 0)
+                        const tot = Number(backend.searchMatchCount).toLocaleString(Qt.locale(), 'f', 0)
+                        return qsTr("%1 / %2").arg(cur).arg(tot)
+                    }
+                    font.pixelSize: 12
+                    color: (backend.searchQuery !== "" && !backend.searching && backend.searchMatchCount === 0)
+                        ? theme.colors.red
+                        : reader.mutedInk
+                }
+
+                ToolbarButton {
+                    text: "↑"
+                    hint: qsTr("Previous match (Shift+Enter)")
+                    implicitWidth: 32
+                    leftPadding: 0
+                    rightPadding: 0
+                    enabled: backend.searchMatchCount > 0
+                    onClicked: backend.previousMatch()
+                }
+                ToolbarButton {
+                    text: "↓"
+                    hint: qsTr("Next match (Enter)")
+                    implicitWidth: 32
+                    leftPadding: 0
+                    rightPadding: 0
+                    enabled: backend.searchMatchCount > 0
+                    onClicked: backend.nextMatch()
+                }
+                ToolbarButton {
+                    text: "✕"
+                    hint: qsTr("Close find bar (Esc)")
+                    implicitWidth: 32
+                    leftPadding: 0
+                    rightPadding: 0
+                    onClicked: reader.closeFind()
+                }
+            }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: reader.dividerColor
+            }
+        }
+
+        // Outline sidebar + Continuous page reader.
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            // Collapsible Table of Contents sidebar (T).
+            Rectangle {
+                id: outlinePane
+                objectName: "outlinePane"
+                Layout.preferredWidth: 260
+                Layout.fillHeight: true
+                visible: reader.outlineOpen
+                color: reader.barSurface
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    spacing: 0
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.margins: 12
+                        spacing: 8
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Outline")
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                            horizontalAlignment: Text.AlignLeft
+                        }
+                        ToolbarButton {
+                            text: "✕"
+                            implicitWidth: 28
+                            implicitHeight: 26
+                            leftPadding: 0
+                            rightPadding: 0
+                            onClicked: reader.outlineOpen = false
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 1
+                        color: reader.dividerColor
+                    }
+
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+
+                        ListView {
+                            id: outlineList
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            clip: true
+                            spacing: 2
+                            visible: backend.hasOutline
+                            model: backend.outline
+
+                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                            delegate: Rectangle {
+                                required property int index
+                                required property var modelData
+                                width: outlineList.width
+                                height: 34
+                                radius: Math.min(4, theme.radius)
+                                readonly property bool isActive: modelData.pageIndex === backend.currentIndex
+                                color: isActive
+                                    ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.16)
+                                    : (outlineHover.hovered
+                                        ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.07)
+                                        : "transparent")
+
+                                HoverHandler { id: outlineHover }
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10 + Math.min(4, modelData.depth) * 14
+                                    anchors.rightMargin: 10
+                                    spacing: 8
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: modelData.title
+                                        font.pixelSize: 12
+                                        font.weight: isActive ? Font.DemiBold : Font.Normal
+                                        color: isActive ? theme.accent : theme.foreground
+                                        elide: Text.ElideRight
+                                        horizontalAlignment: Text.AlignLeft
+                                    }
+
+                                    Label {
+                                        text: {
+                                            void translator.language
+                                            return Number(modelData.pageIndex + 1).toLocaleString(Qt.locale(), 'f', 0)
+                                        }
+                                        font.pixelSize: 11
+                                        color: reader.mutedInk
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: backend.jumpToPage(modelData.pageIndex)
+                                }
+                            }
+                        }
+
+                        Label {
+                            anchors.centerIn: parent
+                            width: parent.width - 32
+                            visible: !backend.hasOutline
+                            text: qsTr("No outline in this document")
+                            font.pixelSize: 12
+                            color: reader.mutedInk
+                            wrapMode: Text.Wrap
+                            horizontalAlignment: Text.AlignHCenter
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.right: parent.right
+                    width: 1
+                    color: reader.dividerColor
+                }
+            }
+
+            // Continuous page viewport.
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                ListView {
+                    id: readerList
+                    objectName: "readerList"
+                    anchors.fill: parent
+                    clip: true
+                    spacing: 20
+                    topMargin: 20
+                    bottomMargin: 28
+                    cacheBuffer: 900
+                    boundsBehavior: Flickable.StopAtBounds
+                    model: backend.pages
+
+                    readonly property real maxRenderedW: {
+                        const base = reader.baseWidthRef
+                        return reader.fitMode === "manual" ? Math.round(base * reader.zoomScale) : base
+                    }
+                    contentWidth: Math.max(width, maxRenderedW + 48)
+
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    onContentYChanged: {
+                        if (reader.programmaticJump || count === 0)
+                            return
+                        const hit = indexAt(contentX + width / 2, contentY + Math.min(height * 0.35, 220))
+                        if (hit >= 0 && hit !== backend.currentIndex)
+                            backend.currentIndex = hit
+                    }
+
+                    // Ctrl+Wheel zooms smoothly without hijacking normal scrolling.
+                    WheelHandler {
+                        acceptedModifiers: Qt.ControlModifier
+                        onWheel: function(event) {
+                            if (event.angleDelta.y > 0)
+                                reader.zoomIn()
+                            else if (event.angleDelta.y < 0)
+                                reader.zoomOut()
+                        }
+                    }
+
+                    delegate: Item {
+                        id: pageItem
+                        required property int index
+                        required property int pageId
+                        required property int sourceId
+                        required property string sourceName
+                        required property int sourcePage
+                        required property int sourcePageNumber
+                        required property bool isImage
+                        required property int extraRotation
+                        required property real aspect
+                        required property bool selected
+
+                        readonly property real safeAspect: Math.max(0.35, Math.min(2.8, aspect))
+                        readonly property real availW: Math.max(200, readerList.width - 48)
+                        readonly property real availH: Math.max(200, readerList.height - 44)
+                        readonly property real paperW: {
+                            if (reader.fitMode === "page")
+                                return Math.max(120, Math.round(Math.min(availW, availH * safeAspect)))
+                            if (reader.fitMode === "manual")
+                                return Math.max(120, Math.round(availW * reader.zoomScale))
+                            return Math.max(120, Math.round(availW))
+                        }
+                        readonly property real paperH: Math.max(120, Math.round(paperW / safeAspect))
+                        readonly property int renderPx: Math.min(2400, Math.max(1000, Math.ceil(paperW * 1.5 / 200) * 200))
+                        readonly property bool swapped: (extraRotation % 180) !== 0
+                        readonly property var pageMatches: backend.matchRectsByPage[String(index)] || []
+
+                        width: Math.max(readerList.width, paperW + 48)
+                        height: paperH
+
+                        // Subtle drop shadow under the paper sheet.
+                        Rectangle {
+                            anchors.centerIn: paper
+                            anchors.verticalCenterOffset: 3
+                            width: paper.width
+                            height: paper.height
+                            radius: Math.min(2, theme.radius)
+                            color: Qt.rgba(0, 0, 0, theme.light ? 0.16 : 0.45)
+                        }
+
+                        Rectangle {
+                            id: paper
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            y: 0
+                            width: pageItem.paperW
+                            height: pageItem.paperH
+                            color: "#ffffff"
+                            clip: true
+
+                            Image {
+                                id: pageImg
+                                anchors.centerIn: parent
+                                width: pageItem.swapped ? paper.height : paper.width
+                                height: pageItem.swapped ? paper.width : paper.height
+                                rotation: pageItem.extraRotation
+                                asynchronous: true
+                                cache: true
+                                smooth: true
+                                mipmap: true
+                                fillMode: Image.PreserveAspectFit
+                                sourceSize.width: pageItem.renderPx
+                                source: pageItem.sourceId > 0
+                                    ? ("image://pages/" + backend.renderGeneration + "/" + pageItem.sourceId + "/" + pageItem.sourcePage + "/" + pageItem.renderPx)
+                                    : ""
+                            }
+
+                            BusyIndicator {
+                                anchors.centerIn: parent
+                                running: pageImg.status === Image.Loading
+                                visible: running
+                            }
+
+                            // Search match highlights (normalized [0..1] display coords).
+                            Repeater {
+                                model: pageItem.pageMatches
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    x: modelData.x * paper.width - 2
+                                    y: modelData.y * paper.height - 1
+                                    width: modelData.w * paper.width + 4
+                                    height: modelData.h * paper.height + 2
+                                    radius: 2
+                                    color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, modelData.active ? 0.42 : 0.22)
+                                    border.width: modelData.active ? 2 : 0
+                                    border.color: theme.accent
+                                }
+                            }
+
+                            // Active drag-selection box for copying PDF text.
+                            Rectangle {
+                                id: selectionRect
+                                visible: reader.selectionPage === pageItem.index && reader.hasSelection
+                                x: reader.selX * paper.width
+                                y: reader.selY * paper.height
+                                width: reader.selW * paper.width
+                                height: reader.selH * paper.height
+                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.24)
+                                border.width: 1
+                                border.color: theme.accent
+                            }
+
+                            // Click-and-drag text selection handler.
+                            MouseArea {
+                                id: selectArea
+                                anchors.fill: parent
+                                acceptedButtons: Qt.LeftButton
+                                cursorShape: Qt.IBeamCursor
+                                property point startPt: Qt.point(0, 0)
+                                property bool dragging: false
+
+                                onPressed: function(mouse) {
+                                    startPt = Qt.point(mouse.x, mouse.y)
+                                    dragging = false
+                                    preventStealing = false
+                                    backend.currentIndex = pageItem.index
+                                }
+                                onPositionChanged: function(mouse) {
+                                    if (!(mouse.buttons & Qt.LeftButton))
+                                        return
+                                    const dx = mouse.x - startPt.x
+                                    const dy = mouse.y - startPt.y
+                                    if (!dragging && (dx * dx + dy * dy) > 36) {
+                                        dragging = true
+                                        preventStealing = true
+                                    }
+                                    if (dragging) {
+                                        const x0 = Math.max(0, Math.min(paper.width, Math.min(startPt.x, mouse.x)))
+                                        const y0 = Math.max(0, Math.min(paper.height, Math.min(startPt.y, mouse.y)))
+                                        const x1 = Math.max(0, Math.min(paper.width, Math.max(startPt.x, mouse.x)))
+                                        const y1 = Math.max(0, Math.min(paper.height, Math.max(startPt.y, mouse.y)))
+                                        reader.selectionPage = pageItem.index
+                                        reader.selX = x0 / Math.max(1, paper.width)
+                                        reader.selY = y0 / Math.max(1, paper.height)
+                                        reader.selW = (x1 - x0) / Math.max(1, paper.width)
+                                        reader.selH = (y1 - y0) / Math.max(1, paper.height)
+                                    }
+                                }
+                                onReleased: {
+                                    if (!dragging)
+                                        reader.clearSelection()
+                                    dragging = false
+                                    preventStealing = false
+                                }
+                                onCanceled: {
+                                    dragging = false
+                                    preventStealing = false
+                                }
+                            }
+
+                            // Floating Copy button anchored right beside the finished text selection.
+                            ToolbarButton {
+                                visible: reader.selectionPage === pageItem.index && reader.hasSelection && !selectArea.dragging
+                                text: qsTr("Copy")
+                                highlighted: true
+                                implicitHeight: 28
+                                leftPadding: 10
+                                rightPadding: 10
+                                x: Math.max(6, Math.min(paper.width - width - 6, (reader.selX + reader.selW) * paper.width - width))
+                                y: {
+                                    const below = (reader.selY + reader.selH) * paper.height + 6
+                                    if (below + height <= paper.height - 6)
+                                        return below
+                                    return Math.max(6, reader.selY * paper.height - height - 6)
+                                }
+                                z: 10
+                                onClicked: {
+                                    reader.copySelectionOrPage()
+                                    reader.clearSelection()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

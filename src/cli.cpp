@@ -448,6 +448,96 @@ int cmdRender(const QStringList &arguments) {
     return 0;
 }
 
+int cmdText(const QStringList &arguments) {
+    CliCmd cmd(QStringLiteral("text"), QStringLiteral("Extract text from all or selected pages of a PDF."));
+    cmd.parser.addPositionalArgument(QStringLiteral("pdf"), QStringLiteral("Source PDF"), QStringLiteral("<pdf>"));
+    cmd.parser.addOption({{QStringLiteral("p"), QStringLiteral("pages")},
+                          QStringLiteral("Optional 1-based page expression (default: all)"),
+                          QStringLiteral("spec")});
+    cmd.addJsonOption();
+    cmd.parser.process(arguments);
+
+    const QString input = cmd.parser.positionalArguments().value(1);
+    if (input.isEmpty())
+        return fail(QStringLiteral("Usage: sheaf text <pdf> [--pages <spec>]"));
+
+    QString err;
+    auto info = pdfops::inspectFile(input, &err);
+    if (!info)
+        return fail(err);
+
+    QList<int> indices;
+    if (cmd.parser.isSet(QStringLiteral("pages"))) {
+        auto parsed = pdfops::parsePageRanges(cmd.parser.value(QStringLiteral("pages")), info->pages.size(), &err);
+        if (!parsed)
+            return fail(err);
+        for (const auto &sel : *parsed)
+            indices.append(sel.pageIndex);
+    } else {
+        for (int i = 0; i < info->pages.size(); ++i)
+            indices.append(i);
+    }
+
+    QJsonArray pagesJson;
+    for (int idx : indices) {
+        const QString txt = pdfops::extractPageText(info->pages.at(idx));
+        pagesJson.append(QJsonObject{{QStringLiteral("page"), idx + 1}, {QStringLiteral("text"), txt}});
+        if (!cmd.isJson()) {
+            if (indices.size() > 1)
+                printLine(stdout, QString("=== Page %1 ===").arg(idx + 1));
+            printLine(stdout, txt);
+        }
+    }
+    if (cmd.isJson()) {
+        printJson({{QStringLiteral("path"), info->path}, {QStringLiteral("pages"), pagesJson}});
+    }
+    return 0;
+}
+
+int cmdSearch(const QStringList &arguments) {
+    CliCmd cmd(QStringLiteral("search"), QStringLiteral("Search text across a PDF and return matching pages and boxes."));
+    cmd.parser.addPositionalArgument(QStringLiteral("pdf"), QStringLiteral("Source PDF"), QStringLiteral("<pdf>"));
+    cmd.parser.addPositionalArgument(QStringLiteral("query"), QStringLiteral("Text to search for"), QStringLiteral("<query>"));
+    cmd.addJsonOption();
+    cmd.parser.process(arguments);
+
+    const QString input = cmd.parser.positionalArguments().value(1);
+    const QString query = cmd.parser.positionalArguments().value(2);
+    if (input.isEmpty() || query.isEmpty())
+        return fail(QStringLiteral("Usage: sheaf search <pdf> <query>"));
+
+    QString err;
+    auto info = pdfops::inspectFile(input, &err);
+    if (!info)
+        return fail(err);
+
+    const QList<pdfops::SearchHit> hits = pdfops::searchPages(info->pages, query);
+    QJsonArray hitsJson;
+    for (const auto &h : hits) {
+        hitsJson.append(QJsonObject{
+            {QStringLiteral("page"), h.pageIndex + 1},
+            {QStringLiteral("x"), std::round(h.rect.x() * 10000.0) / 10000.0},
+            {QStringLiteral("y"), std::round(h.rect.y() * 10000.0) / 10000.0},
+            {QStringLiteral("w"), std::round(h.rect.width() * 10000.0) / 10000.0},
+            {QStringLiteral("h"), std::round(h.rect.height() * 10000.0) / 10000.0},
+        });
+    }
+
+    if (cmd.isJson()) {
+        printJson({
+            {QStringLiteral("path"), info->path},
+            {QStringLiteral("query"), query},
+            {QStringLiteral("count"), static_cast<int>(hits.size())},
+            {QStringLiteral("matches"), hitsJson},
+        });
+    } else {
+        printLine(stdout, QString("Found %1 matches for \"%2\" in %3").arg(hits.size()).arg(query, info->name));
+        for (const auto &h : hits)
+            printLine(stdout, QString("  page %1").arg(h.pageIndex + 1));
+    }
+    return 0;
+}
+
 int cmdSkill(const QStringList &arguments) {
     CliCmd cmd(QStringLiteral("skill"), QStringLiteral("Print the agent skill, or install it with: sheaf skill install."));
     cmd.parser.addPositionalArgument(QStringLiteral("install"),
@@ -521,6 +611,8 @@ QString cliSummary() {
         "  sheaf open [files...]             Same as above\n\n"
         "Commands that need no display (sheaf help <command> for options):\n"
         "  info <file>                       Page count, file size, and page dimensions\n"
+        "  text <pdf> [--pages <spec>]       Extract text from pages\n"
+        "  search <pdf> <query>              Search text across pages\n"
         "  merge <in1> <in2>... -o <out>     Merge PDFs and images into one PDF\n"
         "  extract <pdf> --pages <spec> -o   Extract, reorder, or rotate pages\n"
         "  rotate <pdf> --degrees <deg> -o   Rotate all or selected pages\n"
@@ -533,6 +625,8 @@ QString cliSummary() {
 bool isCliCommand(const QString &word) {
     static const QStringList commands = {
         QStringLiteral("info"),
+        QStringLiteral("text"),
+        QStringLiteral("search"),
         QStringLiteral("merge"),
         QStringLiteral("extract"),
         QStringLiteral("rotate"),
@@ -549,6 +643,10 @@ int runCli(const QStringList &arguments) {
     const QString cmd = arguments.value(1);
     if (cmd == QLatin1String("info"))
         return cmdInfo(arguments);
+    if (cmd == QLatin1String("text"))
+        return cmdText(arguments);
+    if (cmd == QLatin1String("search"))
+        return cmdSearch(arguments);
     if (cmd == QLatin1String("merge"))
         return cmdMerge(arguments);
     if (cmd == QLatin1String("extract"))

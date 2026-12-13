@@ -2,6 +2,7 @@
 
 #include <QImage>
 #include <QList>
+#include <QRectF>
 #include <QString>
 #include <QStringList>
 
@@ -28,12 +29,25 @@ struct PageSpec {
     }
 };
 
+struct OutlineEntry {
+    QString title;
+    QString sourcePath;
+    int sourcePage = 0; // 0-based page index inside sourcePath
+    int depth = 0;
+};
+
+struct SearchHit {
+    int pageIndex = 0; // 0-based index into the current workspace pages
+    QRectF rect;       // Normalized [0..1] display box accounting for extraRotation
+};
+
 struct SourceInfo {
     QString path;
     QString name;
     bool isImage = false;
     qint64 fileSize = 0;
     QList<PageSpec> pages;
+    QList<OutlineEntry> outline;
 };
 
 struct PageSelection {
@@ -52,8 +66,20 @@ bool isPdfPath(const QString &path);
 bool isSupportedImagePath(const QString &path);
 bool isSupportedInputPath(const QString &path);
 
-// Inspect a PDF or image file and return its page descriptors.
+// Map a normalized [0..1] rectangle between unrotated PDF space and displayed
+// (extraRotation clockwise) space.
+QRectF rotateNormalizedRect(const QRectF &r, int clockwiseDegrees);
+QRectF unrotateNormalizedRect(const QRectF &r, int clockwiseDegrees);
+
+// Inspect a PDF or image file and return its page descriptors and outline.
 std::optional<SourceInfo> inspectFile(const QString &path, QString *error = nullptr);
+
+// Search across an ordered list of workspace pages (case-insensitive).
+QList<SearchHit> searchPages(const QList<PageSpec> &pages, const QString &query);
+
+// Extract text from a single page, optionally limited to a normalized [0..1]
+// rectangle in displayed (rotated) coordinates.
+QString extractPageText(const PageSpec &page, const QRectF &displayNormRect = {});
 
 // Parse a 1-based page expression like "1,3-5,2r90,7-4" into 0-based selections.
 std::optional<QList<PageSelection>> parsePageRanges(const QString &spec, int pageCount, QString *error = nullptr);

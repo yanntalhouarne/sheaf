@@ -25,7 +25,7 @@ Popup {
     }
 
     ColumnLayout {
-        spacing: 12
+        spacing: 10
         LayoutMirroring.enabled: help.rightToLeft
         LayoutMirroring.childrenInherit: true
 
@@ -38,19 +38,21 @@ Popup {
 
         Repeater {
             model: [
+                { keys: "Tab", action: qsTr("Switch between Pages and Read modes") },
                 { keys: "O / A", action: qsTr("Open or add PDFs and images") },
-                { keys: "Arrows / HJKL", action: qsTr("Move focus across pages") },
-                { keys: "Space", action: qsTr("Preview focused page") },
+                { keys: "Ctrl+F", action: qsTr("Find text in document") },
+                { keys: "T / G / F", action: qsTr("Outline / Go to page / Fit width or page") },
+                { keys: "Ctrl+C / Ctrl+Shift+C", action: qsTr("Copy selected text / Copy full page text") },
+                { keys: "Arrows / HJKL", action: qsTr("Scroll or move focus across pages") },
+                { keys: "Space / PgUp / PgDn", action: qsTr("Read page / Scroll by screen") },
                 { keys: "X / Ctrl+A", action: qsTr("Toggle page selection / select all") },
                 { keys: "R / Shift+R", action: qsTr("Rotate clockwise / counterclockwise") },
                 { keys: "[ / ]", action: qsTr("Move selected pages earlier / later") },
-                { keys: "D", action: qsTr("Duplicate selected pages") },
-                { keys: "Delete", action: qsTr("Remove selected pages") },
-                { keys: "E / Shift+S", action: qsTr("Extract selection / Split PDF") },
-                { keys: "C", action: qsTr("Compress PDF") },
+                { keys: "D / Delete", action: qsTr("Duplicate / Remove selected pages") },
+                { keys: "E / Shift+S / C", action: qsTr("Extract / Split / Compress PDF") },
                 { keys: "Ctrl+S", action: qsTr("Save PDF") },
                 { keys: "Ctrl+Z / Ctrl+Shift+Z", action: qsTr("Undo / Redo") },
-                { keys: "+ / - / 0", action: qsTr("Zoom thumbnails in / out / reset") },
+                { keys: "+ / - / 0", action: qsTr("Zoom in / out / reset") },
                 { keys: "? / Q", action: qsTr("Show shortcuts / Quit") }
             ]
 
@@ -59,7 +61,7 @@ Popup {
                 spacing: 24
 
                 Label {
-                    Layout.preferredWidth: 148
+                    Layout.preferredWidth: 168
                     text: modelData.keys
                     color: theme.accent
                     font.pixelSize: 13

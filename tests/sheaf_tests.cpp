@@ -347,6 +347,37 @@ private slots:
         QVERIFY(QFileInfo::exists(dst));
     }
 
+    void pdfOpsSearchAndTextExtractionWithRotation() {
+        QTemporaryDir dir;
+        const QString pdfPath = dir.filePath("searchable.pdf");
+        QVERIFY(makeSamplePdf(pdfPath, 3));
+
+        QString err;
+        auto info = pdfops::inspectFile(pdfPath, &err);
+        QVERIFY2(info.has_value(), qPrintable(err));
+
+        // Full-text search across all pages.
+        const auto hits = pdfops::searchPages(info->pages, "Sample Document");
+        QCOMPARE(hits.size(), 3);
+        QCOMPARE(hits[0].pageIndex, 0);
+        QCOMPARE(hits[1].pageIndex, 1);
+        QCOMPARE(hits[2].pageIndex, 2);
+
+        // Rotated page search coordinates transform cleanly into display space.
+        QList<pdfops::PageSpec> rotatedPages = info->pages;
+        rotatedPages[0].extraRotation = 90;
+        const auto rotHits = pdfops::searchPages(rotatedPages, "Page 1");
+        QCOMPARE(rotHits.size(), 1);
+        const QRectF unrot = pdfops::unrotateNormalizedRect(rotHits[0].rect, 90);
+        QVERIFY(unrot.top() < 0.35);
+
+        // Text extraction works both on full page and on rotated display region.
+        const QString fullText = pdfops::extractPageText(info->pages[1]);
+        QVERIFY(fullText.contains("Page 2"));
+        const QString regionText = pdfops::extractPageText(rotatedPages[0], rotHits[0].rect.adjusted(-0.02, -0.02, 0.02, 0.02));
+        QVERIFY(regionText.contains("Page 1"));
+    }
+
     void backendEditUndoRedoAndAsyncOperations() {
         QTemporaryDir dir;
         const QString pdfA = dir.filePath("a.pdf");
@@ -361,6 +392,27 @@ private slots:
         QVERIFY(backend.openPaths({pdfA}, false));
         QCOMPARE(backend.pageCount(), 3);
         QVERIFY(!backend.dirty());
+        // Opening a single PDF enters Read mode automatically.
+        QVERIFY(backend.readMode());
+
+        // Async text search finds matches across pages and cycles cleanly.
+        backend.startSearch("Sample Document");
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.searching() && backend.searchMatchCount() == 3, 5000);
+        QCOMPARE(backend.currentMatchIndex(), 0);
+        backend.nextMatch();
+        QCOMPARE(backend.currentMatchIndex(), 1);
+        QCOMPARE(backend.currentIndex(), 1);
+        backend.previousMatch();
+        QCOMPARE(backend.currentMatchIndex(), 0);
+        backend.clearSearch();
+        QCOMPARE(backend.searchMatchCount(), 0);
+
+        // Full-page text extraction & copy succeeds.
+        QVERIFY(backend.copyCurrentPageText());
+
+        // Switch to Pages mode to test organizer edits.
+        backend.setReadMode(false);
+        QVERIFY(!backend.readMode());
 
         // Rotate, check dirty, undo back to clean state.
         backend.setCurrentIndex(0);
@@ -638,8 +690,40 @@ private slots:
         QCOMPARE(openBtn->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
 
-        // Open a sample PDF and drive edits from the keyboard.
+        // Open a single sample PDF: opens directly in Read mode.
         QVERIFY(backend.openPaths({pdf}, false));
+        QVERIFY(backend.readMode());
+        auto *readerView = item(window->contentItem(), "readerView");
+        QVERIFY(readerView);
+        QTRY_VERIFY(readerView->isVisible());
+
+        // Ctrl+F opens Find bar; Escape closes it.
+        auto *findBar = item(window->contentItem(), "findBar");
+        QVERIFY(findBar);
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(findBar->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!findBar->isVisible());
+
+        // T toggles Outline sidebar.
+        auto *outlinePane = item(window->contentItem(), "outlinePane");
+        QVERIFY(outlinePane);
+        QTest::keyClick(window, Qt::Key_T);
+        QTRY_VERIFY(outlinePane->isVisible());
+        QTest::keyClick(window, Qt::Key_T);
+        QTRY_VERIFY(!outlinePane->isVisible());
+
+        // G opens Go-to-page dialog; Escape closes it.
+        auto *goToDlg = window->findChild<QObject *>("goToPageDialog");
+        QVERIFY(goToDlg);
+        QTest::keyClick(window, Qt::Key_G);
+        QTRY_VERIFY(goToDlg->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!goToDlg->property("visible").toBool());
+
+        // Tab switches cleanly from Read mode into Pages organizer grid.
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(!backend.readMode());
         auto *grid = item(window->contentItem(), "pageGrid");
         QVERIFY(grid);
         QTRY_VERIFY(grid->isVisible());
@@ -649,13 +733,11 @@ private slots:
         QCOMPARE(backend.currentRotation(), 90);
         QVERIFY(backend.dirty());
 
-        // Preview overlay toggles with Space and closes on Escape.
-        auto *preview = window->findChild<QObject *>("previewOverlay");
-        QVERIFY(preview);
+        // Space in Pages mode switches back to Read mode; Escape returns to Pages.
         QTest::keyClick(window, Qt::Key_Space);
-        QTRY_VERIFY(preview->property("opened").toBool());
+        QTRY_VERIFY(backend.readMode());
         QTest::keyClick(window, Qt::Key_Escape);
-        QTRY_VERIFY(!preview->property("visible").toBool());
+        QTRY_VERIFY(!backend.readMode());
 
         // Compress dialog opens on C and closes on Escape.
         auto *compressDlg = window->findChild<QObject *>("compressDialog");
