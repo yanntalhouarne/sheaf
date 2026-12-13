@@ -230,6 +230,10 @@ QByteArray renderStampOverlayPdf(const QList<PageSpec> &pages, const QList<PageG
                 QFont font(QStringLiteral("Sans Serif"));
                 // At 72 DPI, pixelSize matches PDF points 1:1.
                 font.setPixelSize(std::clamp(static_cast<int>(std::llround(st.fontSizePt)), 6, 96));
+                // Disable OpenType ligatures (fi/fl/ffi) so stamped text stays literally
+                // searchable and copyable across fonts like Noto Sans in QPdfWriter.
+                font.setFeature(QFont::Tag("liga"), 0);
+                font.setFeature(QFont::Tag("clig"), 0);
                 painter.setFont(font);
                 painter.setPen(ink);
                 painter.drawText(target, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, st.text);
