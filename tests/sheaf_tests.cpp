@@ -6,10 +6,12 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QNativeGestureEvent>
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPainter>
 #include <QPdfWriter>
+#include <QPointingDevice>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -17,6 +19,7 @@
 #include <QQuickWindow>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QWheelEvent>
 #include <QtTest>
 
 #include "backend.h"
@@ -801,6 +804,67 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!goToDlg->property("visible").toBool());
 
+        // Native trackpad pinch-to-zoom (TouchPad & Wayland pointer Mouse device) and Ctrl+trackpad scroll.
+        auto *readerList = item(window->contentItem(), "readerList");
+        QVERIFY(readerList);
+        const QPointF readerCenter = readerList->mapToScene(QPointF(readerList->width() * 0.5, readerList->height() * 0.5));
+
+        auto sendPinch = [&](const QPointingDevice *dev, qreal zoomDelta) {
+            QNativeGestureEvent beginEv(Qt::BeginNativeGesture, dev, 2, readerCenter, readerCenter, readerCenter, 0.0, {});
+            QCoreApplication::sendEvent(window, &beginEv);
+            QNativeGestureEvent zoomEv(Qt::ZoomNativeGesture, dev, 2, readerCenter, readerCenter, readerCenter, zoomDelta, {});
+            QCoreApplication::sendEvent(window, &zoomEv);
+            QNativeGestureEvent endEv(Qt::EndNativeGesture, dev, 2, readerCenter, readerCenter, readerCenter, 0.0, {});
+            QCoreApplication::sendEvent(window, &endEv);
+        };
+
+        QPointingDevice touchpad(QStringLiteral("test-touchpad"), 101, QInputDevice::DeviceType::TouchPad,
+                                 QPointingDevice::PointerType::Finger, QInputDevice::Capability::Position, 5, 0);
+        const qreal beforeTouchpadPinch = readerView->property("zoomScale").toReal();
+        sendPinch(&touchpad, 0.25);
+        QTRY_VERIFY2(readerView->property("zoomScale").toReal() > beforeTouchpadPinch + 0.15,
+                     qPrintable(QString("TouchPad pinch did not zoom: before=%1 after=%2")
+                                    .arg(beforeTouchpadPinch)
+                                    .arg(readerView->property("zoomScale").toReal())));
+        QTRY_COMPARE(readerView->property("settledZoomScale").toReal(), readerView->property("zoomScale").toReal());
+
+        // Also test Mouse-typed native gesture (how Wayland pointer-gestures can report pinch).
+        const qreal beforeMousePinch = readerView->property("zoomScale").toReal();
+        sendPinch(QPointingDevice::primaryPointingDevice(), -0.2);
+        QTRY_VERIFY2(readerView->property("zoomScale").toReal() < beforeMousePinch - 0.1,
+                     qPrintable(QString("Pointer-device pinch did not zoom out: before=%1 after=%2")
+                                    .arg(beforeMousePinch)
+                                    .arg(readerView->property("zoomScale").toReal())));
+
+        // Smooth Ctrl+trackpad scroll zoom (Wayland sends both pixelDelta and angleDelta).
+        const qreal beforeWheelZoom = readerView->property("zoomScale").toReal();
+        QWheelEvent trackpadWheelEv(readerCenter, readerCenter, QPoint(0, 72), QPoint(0, 72),
+                                    Qt::NoButton, Qt::ControlModifier, Qt::ScrollUpdate, false,
+                                    Qt::MouseEventNotSynthesized, &touchpad);
+        QCoreApplication::sendEvent(window, &trackpadWheelEv);
+        QTRY_VERIFY2(readerView->property("zoomScale").toReal() > beforeWheelZoom + 0.1,
+                     qPrintable(QString("Ctrl+trackpad scroll did not zoom: before=%1 after=%2")
+                                    .arg(beforeWheelZoom)
+                                    .arg(readerView->property("zoomScale").toReal())));
+
+        // Standard mouse Ctrl+wheel zoom out (angleDelta only).
+        const qreal beforeMouseWheel = readerView->property("zoomScale").toReal();
+        QWheelEvent mouseWheelEv(readerCenter, readerCenter, QPoint(0, 0), QPoint(0, -120),
+                                 Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false,
+                                 Qt::MouseEventNotSynthesized, QPointingDevice::primaryPointingDevice());
+        QCoreApplication::sendEvent(window, &mouseWheelEv);
+        QTRY_VERIFY2(readerView->property("zoomScale").toReal() < beforeMouseWheel - 0.05,
+                     qPrintable(QString("Mouse Ctrl+wheel did not zoom out: before=%1 after=%2")
+                                    .arg(beforeMouseWheel)
+                                    .arg(readerView->property("zoomScale").toReal())));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            qFuzzyCompare(readerView->property("settledZoomScale").toReal(), readerView->property("zoomScale").toReal()),
+            1000);
+
+        // 0 resets zoom back to 100% Fit Width.
+        QTest::keyClick(window, Qt::Key_0);
+        QTRY_COMPARE(readerView->property("effectiveZoomPercent").toInt(), 100);
+
         // S toggles Sign & Fill mode; placing text/date/check updates overlays cleanly.
         auto *signBar = item(window->contentItem(), "signBar");
         QVERIFY(signBar);
@@ -819,6 +883,19 @@ private slots:
         auto *grid = item(window->contentItem(), "pageGrid");
         QVERIFY(grid);
         QTRY_VERIFY(grid->isVisible());
+
+        // Trackpad pinch also scales page thumbnails in Pages mode.
+        const int beforeTileW = window->property("tileWidth").toInt();
+        const QPointF gridCenter = grid->mapToScene(QPointF(grid->width() * 0.5, grid->height() * 0.5));
+        QNativeGestureEvent gridBegin(Qt::BeginNativeGesture, &touchpad, 2, gridCenter, gridCenter, gridCenter, 0.0, {});
+        QCoreApplication::sendEvent(window, &gridBegin);
+        QNativeGestureEvent gridZoom(Qt::ZoomNativeGesture, &touchpad, 2, gridCenter, gridCenter, gridCenter, 0.25, {});
+        QCoreApplication::sendEvent(window, &gridZoom);
+        QNativeGestureEvent gridEnd(Qt::EndNativeGesture, &touchpad, 2, gridCenter, gridCenter, gridCenter, 0.0, {});
+        QCoreApplication::sendEvent(window, &gridEnd);
+        QTRY_VERIFY(window->property("tileWidth").toInt() > beforeTileW + 20);
+        QTest::keyClick(window, Qt::Key_0);
+        QTRY_COMPARE(window->property("tileWidth").toInt(), 210);
 
         // Rotate with R, check dirty & rotation.
         QTest::keyClick(window, Qt::Key_R);

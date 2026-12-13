@@ -9,7 +9,7 @@ Built in C++20 and Qt Quick on `poppler-qt6`, `libqpdf`, and Ghostscript (`gs`),
 
 ## Features
 
-- **Everyday PDF reader (`Read` mode):** Opening a single PDF launches straight into a fast continuous vertical reader with dynamic crisp zoom (`50%–300%`, `Ctrl+Wheel`, Fit Width / Fit Page), collapsible **Outline / Table of Contents** (`T`), full-document async **`Ctrl+F` search** with accent match highlights, **drag-to-select text + `Ctrl+C` copy**, and quick **Go to page** (`G`).
+- **Everyday PDF reader (`Read` mode):** Opening a single PDF launches straight into a fast continuous vertical reader with smooth trackpad pinch-to-zoom and `Ctrl+Scroll` zoom (`40%–400%`, Fit Width / Fit Page), collapsible **Outline / Table of Contents** (`T`), full-document async **`Ctrl+F` search** with accent match highlights, **drag-to-select text + `Ctrl+C` copy**, and quick **Go to page** (`G`).
 - **Built-in Sign & Fill (`S`):** Draw a signature with mouse/trackpad, type a styled signature, or import a PNG/scan (auto-strips paper background), plus reuse any signatures already saved by Omarchy's Signed app. Click anywhere to place **Signatures**, editable **Text**, **Today's Date**, or vector **Checkmarks (`✓`)**, drag to move/resize, and save as vector-sharp PDF Form XObjects without degrading underlying text.
 - **Visual page workbench (`Pages` mode):** Press `Tab` anytime to flip into the responsive thumbnail grid — drag-and-drop or keyboard-reorder pages, multi-select, rotate with instant zero-flicker feedback, duplicate, delete, or reverse page order.
 - **Mix PDFs and images:** Open or drag-and-drop multiple PDFs and images (PNG, JPEG, WebP, BMP, TIFF) into one unified document.
@@ -38,7 +38,7 @@ Built in C++20 and Qt Quick on `poppler-qt6`, `libqpdf`, and Ghostscript (`gs`),
 | `E` / `Shift+S` / `C` | Extract / Split / Compress PDF |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
-| `+` / `-` / `0` / `Ctrl+Wheel` | Zoom in / out / reset |
+| `+` / `-` / `0` / Pinch / `Ctrl+Scroll` | Zoom in / out / reset |
 | `?` / `Q` | Show shortcuts / Quit (prompts if unsaved) |
 
 ## Command Line

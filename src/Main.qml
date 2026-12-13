@@ -693,6 +693,40 @@ ApplicationWindow {
                                 policy: ScrollBar.AsNeeded
                             }
 
+                            PinchHandler {
+                                id: gridPinchHandler
+                                objectName: "gridPinchHandler"
+                                target: null
+                                acceptedDevices: PointerDevice.TouchPad | PointerDevice.TouchScreen | PointerDevice.Mouse
+                                xAxis.enabled: false
+                                yAxis.enabled: false
+                                rotationAxis.enabled: false
+                                onScaleChanged: function(delta) {
+                                    if (delta > 0 && isFinite(delta))
+                                        win.tileWidth = Math.max(140, Math.min(340, Math.round(win.tileWidth * delta)))
+                                }
+                            }
+
+                            WheelHandler {
+                                id: gridZoomWheelHandler
+                                objectName: "gridZoomWheelHandler"
+                                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                acceptedModifiers: Qt.ControlModifier
+                                target: null
+                                onWheel: function(event) {
+                                    let step = 0
+                                    if (event.pixelDelta.y !== 0)
+                                        step = event.pixelDelta.y / 240.0
+                                    else if (event.angleDelta.y !== 0)
+                                        step = (event.angleDelta.y / 120.0) * 0.14
+                                    if (step !== 0) {
+                                        const factor = Math.pow(2.0, Math.max(-0.5, Math.min(0.5, step)))
+                                        win.tileWidth = Math.max(140, Math.min(340, Math.round(win.tileWidth * factor)))
+                                        event.accepted = true
+                                    }
+                                }
+                            }
+
                             delegate: PageTile {
                                 width: grid.cellWidth
                                 height: grid.cellHeight
@@ -903,7 +937,7 @@ ApplicationWindow {
                             implicitHeight: 26
                             leftPadding: 0
                             rightPadding: 0
-                            enabled: backend.readMode ? readerView.effectiveZoomPercent > 50 : win.tileWidth > 140
+                            enabled: backend.readMode ? readerView.effectiveZoomPercent > 40 : win.tileWidth > 140
                             onClicked: {
                                 if (backend.readMode)
                                     readerView.zoomOut()
@@ -918,7 +952,7 @@ ApplicationWindow {
                             implicitHeight: 26
                             leftPadding: 0
                             rightPadding: 0
-                            enabled: backend.readMode ? readerView.effectiveZoomPercent < 300 : win.tileWidth < 340
+                            enabled: backend.readMode ? readerView.effectiveZoomPercent < 400 : win.tileWidth < 340
                             onClicked: {
                                 if (backend.readMode)
                                     readerView.zoomIn()

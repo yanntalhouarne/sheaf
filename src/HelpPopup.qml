@@ -53,7 +53,7 @@ Popup {
                 { keys: "E / Shift+S / C", action: qsTr("Extract / Split / Compress PDF") },
                 { keys: "Ctrl+S", action: qsTr("Save PDF") },
                 { keys: "Ctrl+Z / Ctrl+Shift+Z", action: qsTr("Undo / Redo") },
-                { keys: "+ / - / 0", action: qsTr("Zoom in / out / reset") },
+                { keys: "+ / - / 0 / Pinch", action: qsTr("Zoom in / out / reset") },
                 { keys: "? / Q", action: qsTr("Show shortcuts / Quit") }
             ]
 

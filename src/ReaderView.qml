@@ -12,6 +12,10 @@ Item {
     property bool editingStampText: false
     property string fitMode: "width" // "width" | "page" | "manual"
     property real zoomScale: 1.0
+    property string settledFitMode: "width"
+    property real settledZoomScale: 1.0
+    readonly property real minZoom: 0.4
+    readonly property real maxZoom: 4.0
 
     signal openSignatureLibraryRequested()
 
@@ -77,31 +81,74 @@ Item {
         return backend.copyCurrentPageText()
     }
 
+    function syncSettledZoom() {
+        zoomSettleTimer.stop()
+        settledFitMode = fitMode
+        settledZoomScale = zoomScale
+    }
+
     function enterManualZoomFromCurrent() {
         if (fitMode !== "manual") {
-            zoomScale = Math.max(0.5, Math.min(3.0, effectiveZoomPercent / 100.0))
+            zoomScale = Math.max(minZoom, Math.min(maxZoom, effectiveZoomPercent / 100.0))
             fitMode = "manual"
         }
     }
 
+    function zoomByFactor(factor, anchorX, anchorY, continuous) {
+        if (!isFinite(factor) || factor <= 0)
+            return
+        const oldScale = fitMode === "manual"
+            ? zoomScale
+            : Math.max(minZoom, Math.min(maxZoom, effectiveZoomPercent / 100.0))
+        const oldContentX = readerList.contentX
+        const oldContentY = readerList.contentY
+        const oldContentW = Math.max(readerList.width, readerList.contentWidth)
+        const ax = (anchorX !== undefined && isFinite(anchorX)) ? anchorX : readerList.width * 0.5
+        const ay = (anchorY !== undefined && isFinite(anchorY)) ? anchorY : readerList.height * 0.5
+
+        enterManualZoomFromCurrent()
+        const nextScale = Math.max(minZoom, Math.min(maxZoom, zoomScale * factor))
+        const appliedRatio = nextScale / Math.max(0.01, oldScale)
+        zoomScale = nextScale
+
+        // Keep the spot under the cursor/pinch centroid anchored while scaling.
+        const newContentW = Math.max(readerList.width, Math.round(baseWidthRef * nextScale) + 48)
+        const oldCenterOffsetX = (oldContentX + ax) - oldContentW * 0.5
+        const maxX = Math.max(0, newContentW - readerList.width)
+        readerList.contentX = Math.max(0, Math.min(maxX, newContentW * 0.5 + oldCenterOffsetX * appliedRatio - ax))
+
+        const maxY = Math.max(0, readerList.contentHeight - readerList.height)
+        readerList.contentY = Math.max(0, Math.min(maxY, (oldContentY + ay) * appliedRatio - ay))
+
+        if (continuous)
+            zoomSettleTimer.restart()
+        else
+            syncSettledZoom()
+    }
+
     function zoomIn() {
         enterManualZoomFromCurrent()
-        zoomScale = Math.min(3.0, Math.round((zoomScale + 0.15) * 100) / 100)
+        const target = Math.min(maxZoom, Math.round((zoomScale + 0.15) * 100) / 100)
+        zoomByFactor(target / Math.max(0.01, zoomScale), readerList.width * 0.5, readerList.height * 0.5, false)
     }
 
     function zoomOut() {
         enterManualZoomFromCurrent()
-        zoomScale = Math.max(0.5, Math.round((zoomScale - 0.15) * 100) / 100)
+        const target = Math.max(minZoom, Math.round((zoomScale - 0.15) * 100) / 100)
+        zoomByFactor(target / Math.max(0.01, zoomScale), readerList.width * 0.5, readerList.height * 0.5, false)
     }
 
     function toggleFitMode() {
         fitMode = fitMode === "page" ? "width" : "page"
         zoomScale = 1.0
+        syncSettledZoom()
     }
 
     function resetZoom() {
         fitMode = "width"
         zoomScale = 1.0
+        readerList.contentX = 0
+        syncSettledZoom()
     }
 
     function scrollBy(dy) {
@@ -125,6 +172,14 @@ Item {
         id: jumpResetTimer
         interval: 80
         onTriggered: reader.programmaticJump = false
+    }
+
+    // Re-rasterize Poppler pages only after a continuous pinch/scroll settles
+    // so live trackpad zooming stays 60fps without re-render stutter.
+    Timer {
+        id: zoomSettleTimer
+        interval: 160
+        onTriggered: reader.syncSettledZoom()
     }
 
     Timer {
@@ -531,14 +586,44 @@ Item {
                             backend.currentIndex = hit
                     }
 
-                    // Ctrl+Wheel zooms smoothly without hijacking normal scrolling.
+                    // Native two-finger trackpad and touchscreen pinch-to-zoom.
+                    PinchHandler {
+                        id: readerPinchHandler
+                        objectName: "readerPinchHandler"
+                        target: null
+                        acceptedDevices: PointerDevice.TouchPad | PointerDevice.TouchScreen | PointerDevice.Mouse
+                        xAxis.enabled: false
+                        yAxis.enabled: false
+                        rotationAxis.enabled: false
+                        onScaleChanged: function(delta) {
+                            if (delta > 0 && isFinite(delta))
+                                reader.zoomByFactor(delta, centroid.position.x, centroid.position.y, true)
+                        }
+                        onActiveChanged: {
+                            if (!active)
+                                reader.syncSettledZoom()
+                        }
+                    }
+
+                    // Proportional Ctrl+Wheel / Ctrl+trackpad two-finger scroll zoom.
                     WheelHandler {
+                        id: readerZoomWheelHandler
+                        objectName: "readerZoomWheelHandler"
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                         acceptedModifiers: Qt.ControlModifier
+                        target: null
                         onWheel: function(event) {
-                            if (event.angleDelta.y > 0)
-                                reader.zoomIn()
-                            else if (event.angleDelta.y < 0)
-                                reader.zoomOut()
+                            let step = 0
+                            if (event.pixelDelta.y !== 0)
+                                step = event.pixelDelta.y / 240.0
+                            else if (event.angleDelta.y !== 0)
+                                step = (event.angleDelta.y / 120.0) * 0.14
+                            if (step !== 0) {
+                                const clamped = Math.max(-0.5, Math.min(0.5, step))
+                                const factor = Math.pow(2.0, clamped)
+                                reader.zoomByFactor(factor, point.position.x, point.position.y, true)
+                                event.accepted = true
+                            }
                         }
                     }
 
@@ -568,7 +653,14 @@ Item {
                             return Math.max(120, Math.round(availW))
                         }
                         readonly property real paperH: Math.max(120, Math.round(paperW / safeAspect))
-                        readonly property int renderPx: Math.min(2400, Math.max(1000, Math.ceil(paperW * 1.5 / 200) * 200))
+                        readonly property real settledPaperW: {
+                            if (reader.settledFitMode === "page")
+                                return Math.max(120, Math.round(Math.min(availW, availH * safeAspect)))
+                            if (reader.settledFitMode === "manual")
+                                return Math.max(120, Math.round(availW * reader.settledZoomScale))
+                            return Math.max(120, Math.round(availW))
+                        }
+                        readonly property int renderPx: Math.min(3200, Math.max(1000, Math.ceil(settledPaperW * 1.5 / 200) * 200))
                         readonly property bool swapped: (extraRotation % 180) !== 0
                         readonly property var pageMatches: backend.matchRectsByPage[String(index)] || []
 
@@ -601,6 +693,7 @@ Item {
                                 height: pageItem.swapped ? paper.width : paper.height
                                 rotation: pageItem.extraRotation
                                 asynchronous: true
+                                retainWhileLoading: true
                                 cache: true
                                 smooth: true
                                 mipmap: true
@@ -613,7 +706,7 @@ Item {
 
                             BusyIndicator {
                                 anchors.centerIn: parent
-                                running: pageImg.status === Image.Loading
+                                running: pageImg.status === Image.Loading && pageImg.implicitWidth === 0
                                 visible: running
                             }
 
