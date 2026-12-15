@@ -243,12 +243,22 @@ ApplicationWindow {
     Shortcut {
         sequences: ["Left", "H"]
         enabled: win.readKeysEnabled && !backend.empty
-        onActivated: backend.jumpToPage(Math.max(0, backend.currentIndex - 1))
+        onActivated: {
+            if (readerView.canPanHorizontally)
+                readerView.panBy(-120, 0)
+            else
+                backend.jumpToPage(Math.max(0, backend.currentIndex - 1))
+        }
     }
     Shortcut {
         sequences: ["Right", "L"]
         enabled: win.readKeysEnabled && !backend.empty
-        onActivated: backend.jumpToPage(Math.min(backend.pageCount - 1, backend.currentIndex + 1))
+        onActivated: {
+            if (readerView.canPanHorizontally)
+                readerView.panBy(120, 0)
+            else
+                backend.jumpToPage(Math.min(backend.pageCount - 1, backend.currentIndex + 1))
+        }
     }
     Shortcut {
         sequence: "Escape"

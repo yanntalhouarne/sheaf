@@ -36,6 +36,7 @@ Item {
     readonly property color mutedInk: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.62)
 
     readonly property real baseWidthRef: Math.max(240, readerList.width - 48)
+    readonly property bool canPanHorizontally: readerList.contentWidth > readerList.width + 2
     readonly property int effectiveZoomPercent: {
         if (fitMode === "manual")
             return Math.round(zoomScale * 100)
@@ -94,6 +95,31 @@ Item {
         }
     }
 
+    function minScrollY() {
+        return readerList.originY - readerList.topMargin
+    }
+
+    function maxScrollY() {
+        const minY = minScrollY()
+        return Math.max(minY, readerList.originY + readerList.contentHeight + readerList.bottomMargin - readerList.height)
+    }
+
+    function maxScrollX() {
+        return Math.max(0, readerList.contentWidth - readerList.width)
+    }
+
+    function panBy(dx, dy) {
+        if (dx !== 0) {
+            const maxX = maxScrollX()
+            readerList.contentX = Math.max(0, Math.min(maxX, readerList.contentX + dx))
+        }
+        if (dy !== 0) {
+            const minY = minScrollY()
+            const maxY = maxScrollY()
+            readerList.contentY = Math.max(minY, Math.min(maxY, readerList.contentY + dy))
+        }
+    }
+
     function zoomByFactor(factor, anchorX, anchorY, continuous) {
         if (!isFinite(factor) || factor <= 0)
             return
@@ -106,19 +132,40 @@ Item {
         const ax = (anchorX !== undefined && isFinite(anchorX)) ? anchorX : readerList.width * 0.5
         const ay = (anchorY !== undefined && isFinite(anchorY)) ? anchorY : readerList.height * 0.5
 
+        // Anchor the exact page and vertical fraction under the pointer before resizing delegates.
+        const probeY = oldContentY + ay
+        let anchorIdx = readerList.indexAt(oldContentX + readerList.width * 0.5, probeY)
+        if (anchorIdx < 0)
+            anchorIdx = Math.max(0, Math.min(readerList.count - 1, backend.currentIndex))
+        const oldItem = anchorIdx >= 0 ? readerList.itemAtIndex(anchorIdx) : null
+        const hasAnchorItem = oldItem !== null && oldItem.height > 0
+        const anchorFracY = hasAnchorItem
+            ? Math.max(0.0, Math.min(1.0, (probeY - oldItem.y) / oldItem.height))
+            : 0.0
+
         enterManualZoomFromCurrent()
         const nextScale = Math.max(minZoom, Math.min(maxZoom, zoomScale * factor))
         const appliedRatio = nextScale / Math.max(0.01, oldScale)
         zoomScale = nextScale
 
-        // Keep the spot under the cursor/pinch centroid anchored while scaling.
+        // Lay out resized delegates synchronously so vertical anchoring never jumps.
+        readerList.forceLayout()
+
+        // Keep the spot under the cursor/pinch centroid anchored horizontally.
         const newContentW = Math.max(readerList.width, Math.round(baseWidthRef * nextScale) + 48)
         const oldCenterOffsetX = (oldContentX + ax) - oldContentW * 0.5
         const maxX = Math.max(0, newContentW - readerList.width)
         readerList.contentX = Math.max(0, Math.min(maxX, newContentW * 0.5 + oldCenterOffsetX * appliedRatio - ax))
 
-        const maxY = Math.max(0, readerList.contentHeight - readerList.height)
-        readerList.contentY = Math.max(0, Math.min(maxY, (oldContentY + ay) * appliedRatio - ay))
+        const minY = minScrollY()
+        const maxY = maxScrollY()
+        const newItem = anchorIdx >= 0 ? readerList.itemAtIndex(anchorIdx) : null
+        if (hasAnchorItem && newItem !== null && newItem.height > 0) {
+            const targetY = newItem.y + anchorFracY * newItem.height - ay
+            readerList.contentY = Math.max(minY, Math.min(maxY, targetY))
+        } else {
+            readerList.contentY = Math.max(minY, Math.min(maxY, (oldContentY + ay) * appliedRatio - ay))
+        }
 
         if (continuous)
             zoomSettleTimer.restart()
@@ -141,6 +188,7 @@ Item {
     function toggleFitMode() {
         fitMode = fitMode === "page" ? "width" : "page"
         zoomScale = 1.0
+        readerList.contentX = 0
         syncSettledZoom()
     }
 
@@ -152,12 +200,11 @@ Item {
     }
 
     function scrollBy(dy) {
-        const maxY = Math.max(0, readerList.contentHeight - readerList.height)
-        readerList.contentY = Math.max(0, Math.min(maxY, readerList.contentY + dy))
+        panBy(0, dy)
     }
 
     function scrollPage(direction) {
-        scrollBy(direction * Math.max(180, readerList.height * 0.85))
+        panBy(0, direction * Math.max(180, readerList.height * 0.85))
     }
 
     function scrollToPage(idx) {
@@ -567,6 +614,10 @@ Item {
                     bottomMargin: 28
                     cacheBuffer: 900
                     boundsBehavior: Flickable.StopAtBounds
+                    flickableDirection: Flickable.AutoFlickDirection
+                    // Let our dedicated 2D trackpad/wheel/pinch/middle-drag handlers own panning
+                    // so left-click-drag cleanly selects text without fighting ListView flicks.
+                    interactive: false
                     model: backend.pages
 
                     readonly property real maxRenderedW: {
@@ -574,9 +625,16 @@ Item {
                         return reader.fitMode === "manual" ? Math.round(base * reader.zoomScale) : base
                     }
                     contentWidth: Math.max(width, maxRenderedW + 48)
+                    onContentWidthChanged: {
+                        const maxX = reader.maxScrollX()
+                        if (contentX > maxX)
+                            contentX = maxX
+                    }
 
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-                    ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+                    ScrollBar.horizontal: ScrollBar {
+                        policy: reader.canPanHorizontally ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+                    }
 
                     onContentYChanged: {
                         if (reader.programmaticJump || count === 0)
@@ -584,6 +642,129 @@ Item {
                         const hit = indexAt(contentX + width / 2, contentY + Math.min(height * 0.35, 220))
                         if (hit >= 0 && hit !== backend.currentIndex)
                             backend.currentIndex = hit
+                    }
+
+                    // Two-finger horizontal trackpad / tilt-wheel panning (non-blocking so diagonal
+                    // events also flow to the vertical handler below for true 2D trackpad panning).
+                    WheelHandler {
+                        id: readerPanHorizHandler
+                        objectName: "readerPanHorizHandler"
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        acceptedModifiers: Qt.NoModifier
+                        orientation: Qt.Horizontal
+                        target: null
+                        blocking: false
+                        onWheel: function(event) {
+                            const dx = event.pixelDelta.x !== 0
+                                ? -event.pixelDelta.x
+                                : -(event.angleDelta.x / 120.0) * 100.0
+                            if (dx !== 0)
+                                reader.panBy(dx, 0)
+                        }
+                    }
+
+                    // Two-finger vertical trackpad / mouse-wheel panning.
+                    WheelHandler {
+                        id: readerPanVertHandler
+                        objectName: "readerPanVertHandler"
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        acceptedModifiers: Qt.NoModifier
+                        orientation: Qt.Vertical
+                        target: null
+                        blocking: false
+                        onWheel: function(event) {
+                            const dy = event.pixelDelta.y !== 0
+                                ? -event.pixelDelta.y
+                                : -(event.angleDelta.y / 120.0) * 100.0
+                            if (dy !== 0)
+                                reader.panBy(0, dy)
+                        }
+                    }
+
+                    // Shift+Wheel pans horizontally on standard vertical scroll wheels.
+                    WheelHandler {
+                        id: readerShiftPanVertHandler
+                        objectName: "readerShiftPanVertHandler"
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        acceptedModifiers: Qt.ShiftModifier
+                        orientation: Qt.Vertical
+                        target: null
+                        blocking: false
+                        onWheel: function(event) {
+                            const dx = event.pixelDelta.y !== 0
+                                ? -event.pixelDelta.y
+                                : -(event.angleDelta.y / 120.0) * 100.0
+                            if (dx !== 0)
+                                reader.panBy(dx, 0)
+                        }
+                    }
+
+                    // Some compositors translate Shift+Wheel into a horizontal axis with Shift held.
+                    WheelHandler {
+                        id: readerShiftPanHorizHandler
+                        objectName: "readerShiftPanHorizHandler"
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        acceptedModifiers: Qt.ShiftModifier
+                        orientation: Qt.Horizontal
+                        target: null
+                        blocking: false
+                        onWheel: function(event) {
+                            const dx = event.pixelDelta.x !== 0
+                                ? -event.pixelDelta.x
+                                : -(event.angleDelta.x / 120.0) * 100.0
+                            if (dx !== 0)
+                                reader.panBy(dx, 0)
+                        }
+                    }
+
+                    // Middle-click drag (or single-finger touchscreen drag) hand-pans in 2D.
+                    DragHandler {
+                        id: readerMiddlePanHandler
+                        objectName: "readerMiddlePanHandler"
+                        acceptedButtons: Qt.MiddleButton
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        target: null
+                        property real lastX: 0
+                        property real lastY: 0
+                        onActiveChanged: {
+                            if (active) {
+                                lastX = centroid.position.x
+                                lastY = centroid.position.y
+                            }
+                        }
+                        onCentroidChanged: {
+                            if (active) {
+                                const dx = lastX - centroid.position.x
+                                const dy = lastY - centroid.position.y
+                                lastX = centroid.position.x
+                                lastY = centroid.position.y
+                                reader.panBy(dx, dy)
+                            }
+                        }
+                    }
+
+                    DragHandler {
+                        id: readerTouchPanHandler
+                        objectName: "readerTouchPanHandler"
+                        acceptedDevices: PointerDevice.TouchScreen
+                        target: null
+                        property real lastX: 0
+                        property real lastY: 0
+                        onActiveChanged: {
+                            if (active) {
+                                lastX = centroid.position.x
+                                lastY = centroid.position.y
+                            }
+                        }
+                        onCentroidChanged: {
+                            if (active) {
+                                const dx = lastX - centroid.position.x
+                                const dy = lastY - centroid.position.y
+                                lastX = centroid.position.x
+                                lastY = centroid.position.y
+                                reader.panBy(dx, dy)
+                            }
+                        }
                     }
 
                     // Native two-finger trackpad and touchscreen pinch-to-zoom.
