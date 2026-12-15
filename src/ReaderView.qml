@@ -16,6 +16,9 @@ Item {
     property real settledZoomScale: 1.0
     readonly property real minZoom: 0.4
     readonly property real maxZoom: 4.0
+    // Brisk 2D pan speed for Wayland trackpads (matches browsers under Omarchy's 0.4 scroll_factor).
+    readonly property real trackpadPanMultiplier: 2.2
+    readonly property real wheelPanStepPx: 140.0
 
     signal openSignatureLibraryRequested()
 
@@ -656,8 +659,8 @@ Item {
                         blocking: false
                         onWheel: function(event) {
                             const dx = event.pixelDelta.x !== 0
-                                ? -event.pixelDelta.x
-                                : -(event.angleDelta.x / 120.0) * 100.0
+                                ? -event.pixelDelta.x * reader.trackpadPanMultiplier
+                                : -(event.angleDelta.x / 120.0) * reader.wheelPanStepPx
                             if (dx !== 0)
                                 reader.panBy(dx, 0)
                         }
@@ -674,8 +677,8 @@ Item {
                         blocking: false
                         onWheel: function(event) {
                             const dy = event.pixelDelta.y !== 0
-                                ? -event.pixelDelta.y
-                                : -(event.angleDelta.y / 120.0) * 100.0
+                                ? -event.pixelDelta.y * reader.trackpadPanMultiplier
+                                : -(event.angleDelta.y / 120.0) * reader.wheelPanStepPx
                             if (dy !== 0)
                                 reader.panBy(0, dy)
                         }
@@ -692,8 +695,8 @@ Item {
                         blocking: false
                         onWheel: function(event) {
                             const dx = event.pixelDelta.y !== 0
-                                ? -event.pixelDelta.y
-                                : -(event.angleDelta.y / 120.0) * 100.0
+                                ? -event.pixelDelta.y * reader.trackpadPanMultiplier
+                                : -(event.angleDelta.y / 120.0) * reader.wheelPanStepPx
                             if (dx !== 0)
                                 reader.panBy(dx, 0)
                         }
@@ -710,8 +713,8 @@ Item {
                         blocking: false
                         onWheel: function(event) {
                             const dx = event.pixelDelta.x !== 0
-                                ? -event.pixelDelta.x
-                                : -(event.angleDelta.x / 120.0) * 100.0
+                                ? -event.pixelDelta.x * reader.trackpadPanMultiplier
+                                : -(event.angleDelta.x / 120.0) * reader.wheelPanStepPx
                             if (dx !== 0)
                                 reader.panBy(dx, 0)
                         }

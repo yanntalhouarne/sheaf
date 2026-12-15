@@ -867,32 +867,34 @@ private slots:
         QTRY_VERIFY(readerList->property("contentWidth").toReal() > readerList->width() + 100);
 
         // Pure horizontal two-finger trackpad scroll pans contentX left and right cleanly.
+        const qreal panMul = readerView->property("trackpadPanMultiplier").toReal();
+        QVERIFY(panMul >= 2.0);
         const qreal startX = readerList->property("contentX").toReal();
-        QWheelEvent horizRightEv(readerCenter, readerCenter, QPoint(-60, 0), QPoint(-60, 0),
+        QWheelEvent horizRightEv(readerCenter, readerCenter, QPoint(-30, 0), QPoint(-30, 0),
                                  Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false,
                                  Qt::MouseEventNotSynthesized, &touchpad);
         QCoreApplication::sendEvent(window, &horizRightEv);
-        QTRY_VERIFY2(qAbs(readerList->property("contentX").toReal() - (startX + 60.0)) < 2.0,
+        QTRY_VERIFY2(qAbs(readerList->property("contentX").toReal() - (startX + 30.0 * panMul)) < 2.0,
                      qPrintable(QString("Horizontal pan right failed: start=%1 now=%2")
                                     .arg(startX)
                                     .arg(readerList->property("contentX").toReal())));
 
-        QWheelEvent horizLeftEv(readerCenter, readerCenter, QPoint(40, 0), QPoint(40, 0),
+        QWheelEvent horizLeftEv(readerCenter, readerCenter, QPoint(20, 0), QPoint(20, 0),
                                 Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false,
                                 Qt::MouseEventNotSynthesized, &touchpad);
         QCoreApplication::sendEvent(window, &horizLeftEv);
-        QTRY_VERIFY2(qAbs(readerList->property("contentX").toReal() - (startX + 20.0)) < 2.0,
+        QTRY_VERIFY2(qAbs(readerList->property("contentX").toReal() - (startX + 10.0 * panMul)) < 2.0,
                      qPrintable(QString("Horizontal pan left failed: start=%1 now=%2")
                                     .arg(startX)
                                     .arg(readerList->property("contentX").toReal())));
 
-        // Pure vertical two-finger trackpad scroll pans contentY 1:1.
+        // Pure vertical two-finger trackpad scroll pans contentY briskly.
         const qreal startY = readerList->property("contentY").toReal();
-        QWheelEvent vertDownEv(readerCenter, readerCenter, QPoint(0, -80), QPoint(0, -80),
+        QWheelEvent vertDownEv(readerCenter, readerCenter, QPoint(0, -40), QPoint(0, -40),
                                Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false,
                                Qt::MouseEventNotSynthesized, &touchpad);
         QCoreApplication::sendEvent(window, &vertDownEv);
-        QTRY_VERIFY2(qAbs(readerList->property("contentY").toReal() - (startY + 80.0)) < 2.0,
+        QTRY_VERIFY2(qAbs(readerList->property("contentY").toReal() - (startY + 40.0 * panMul)) < 2.0,
                      qPrintable(QString("Vertical pan failed: start=%1 now=%2")
                                     .arg(startY)
                                     .arg(readerList->property("contentY").toReal())));
@@ -900,26 +902,26 @@ private slots:
         // Simultaneous diagonal two-finger trackpad scroll pans BOTH X and Y in one event.
         const qreal diagStartX = readerList->property("contentX").toReal();
         const qreal diagStartY = readerList->property("contentY").toReal();
-        QWheelEvent diagEv(readerCenter, readerCenter, QPoint(-35, -45), QPoint(-35, -45),
+        QWheelEvent diagEv(readerCenter, readerCenter, QPoint(-20, -25), QPoint(-20, -25),
                            Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false,
                            Qt::MouseEventNotSynthesized, &touchpad);
         QCoreApplication::sendEvent(window, &diagEv);
-        QTRY_VERIFY2(qAbs(readerList->property("contentX").toReal() - (diagStartX + 35.0)) < 2.0,
+        QTRY_VERIFY2(qAbs(readerList->property("contentX").toReal() - (diagStartX + 20.0 * panMul)) < 2.0,
                      qPrintable(QString("Diagonal X pan failed: start=%1 now=%2")
                                     .arg(diagStartX)
                                     .arg(readerList->property("contentX").toReal())));
-        QTRY_VERIFY2(qAbs(readerList->property("contentY").toReal() - (diagStartY + 45.0)) < 2.0,
+        QTRY_VERIFY2(qAbs(readerList->property("contentY").toReal() - (diagStartY + 25.0 * panMul)) < 2.0,
                      qPrintable(QString("Diagonal Y pan failed: start=%1 now=%2")
                                     .arg(diagStartY)
                                     .arg(readerList->property("contentY").toReal())));
 
         // Shift+Wheel pans horizontally on standard vertical scroll wheels.
         const qreal shiftStartX = readerList->property("contentX").toReal();
-        QWheelEvent shiftWheelEv(readerCenter, readerCenter, QPoint(0, -50), QPoint(0, -50),
+        QWheelEvent shiftWheelEv(readerCenter, readerCenter, QPoint(0, -25), QPoint(0, -25),
                                  Qt::NoButton, Qt::ShiftModifier, Qt::ScrollUpdate, false,
                                  Qt::MouseEventNotSynthesized, &touchpad);
         QCoreApplication::sendEvent(window, &shiftWheelEv);
-        QTRY_VERIFY2(qAbs(readerList->property("contentX").toReal() - (shiftStartX + 50.0)) < 2.0,
+        QTRY_VERIFY2(qAbs(readerList->property("contentX").toReal() - (shiftStartX + 25.0 * panMul)) < 2.0,
                      qPrintable(QString("Shift+Wheel horizontal pan failed: start=%1 now=%2")
                                     .arg(shiftStartX)
                                     .arg(readerList->property("contentX").toReal())));

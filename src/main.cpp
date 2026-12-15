@@ -36,7 +36,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("sheaf"));
-    app.setApplicationVersion(QStringLiteral("0.2.3"));
+    app.setApplicationVersion(QStringLiteral("0.2.4"));
 
     // Matches the window to sheaf.desktop so the compositor (Wayland app_id)
     // and launcher pick up the installed icon.
